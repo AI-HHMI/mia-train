@@ -265,6 +265,52 @@ def test_normalisation_follows_the_volume_not_the_dtype():
     assert plain[2] == pytest.approx(569 / 65535)
 
 
+def test_an_unclipped_window_is_a_plain_linear_map():
+    """`normalize_clip: false`: the window maps its two ends to 0 and 1 and clips nothing."""
+    block = np.array([100, 219, 569, 919, 2000], dtype=np.uint16)
+    linear = normalize(block, np.dtype(np.uint16), 219.0, 919.0, clip=False)
+    np.testing.assert_allclose(linear, (block.astype(np.float32) - 219) / 700, rtol=1e-6)
+    assert linear[0] < 0 and linear[4] > 1
+    clipped = normalize(block, np.dtype(np.uint16), 219.0, 919.0)
+    assert np.array_equal(clipped, np.clip(linear, 0, 1))
+
+
+def test_an_unclipped_window_reaches_the_reader_as_it_reaches_miao(tmp_path):
+    """A volume with `normalize_clip: false` is predicted on what its model was trained on.
+
+    The reader once clipped every window. A model trained on unclipped input was then handed
+    clipped tiles, which differ wherever the store leaves its window, and was still scored
+    without complaint.
+    """
+    from miao.config import MiaoConfig, VolumeConfig
+    from miao.dataset import VolumeDataset
+
+    from prediction.grid import VolumeGrid
+
+    if "normalize_clip" not in VolumeConfig.model_fields:
+        pytest.skip("this miao has no normalize_clip")
+    _write_slabs(tmp_path, "raw", "uint16", 0)          # slabs along z holding 0 .. 23
+    volume = {"name": "slabs", "path": str(tmp_path), "image_key": "raw",
+              "bounding_box": [[0, 96], [0, 32], [0, 32]],
+              "normalize_min": 8.0, "normalize_max": 16.0, "normalize_clip": False}
+    config = MiaoConfig(volumes=[volume], resolutions=[[1.0] * 3], output_axes="lczyx",
+                        patch_size=[8, 8, 8])
+    grid = VolumeGrid(config, "slabs", [8, 8, 8])
+    handle = grid.image_handle()
+    tiles = np.stack([grid.read_image(handle, native) for native, _ in grid.tiles])
+    # Slab k becomes (k - 8) / 8 under the window [8, 16]: -1 for the first, 1.875 for the last.
+    assert tiles.min() == -1.0 and tiles.max() == 1.875
+
+    sampler = VolumeDataset(config.model_copy(update={"sampling": "sequential", "overlap": 0}))
+    for index in (0, len(sampler) // 2, len(sampler) - 1):
+        sample = sampler[index]
+        low = sample["bbox"].numpy()[0, 0]
+        origin = tuple(
+            int(round((low[a] + grid.level_offset[a]) / grid.level_factor[a])) for a in range(3)
+        )
+        assert np.array_equal(grid.read_image(handle, origin), sample["img"].numpy()[0, 0]), origin
+
+
 # ----------------------------------------------------------------- checks against the run
 
 

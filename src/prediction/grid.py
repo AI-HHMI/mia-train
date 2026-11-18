@@ -148,12 +148,18 @@ def resample_labels(block: np.ndarray, target: tuple[int, ...]) -> np.ndarray:
 
 
 def normalize(
-    block: np.ndarray, dtype: np.dtype, low: float | None, high: float | None
+    block: np.ndarray, dtype: np.dtype, low: float | None, high: float | None, clip: bool = True
 ) -> np.ndarray:
-    """miao's `_normalize_image_tensor`: a window if one is given, else divide by the dtype max."""
+    """miao's `_normalize_image_tensor`: a window if one is given, else divide by the dtype max.
+
+    `clip` is the volume's `normalize_clip`: off, the window is a plain linear map, and values past
+    it fall outside [0, 1].
+    """
     out = block.astype(np.float32)
     if low is not None and high is not None:
-        return (np.clip(out, low, high) - float(low)) / (float(high) - float(low))
+        if clip:
+            out = np.clip(out, low, high)
+        return (out - float(low)) / (float(high) - float(low))
     if np.issubdtype(dtype, np.integer):
         return out / float(np.iinfo(dtype).max)
     return out
@@ -508,10 +514,12 @@ class VolumeGrid:
         # Both of miao's steps, in its order. `normalize: false` leaves the intensities raw -- no
         # window and no division by the dtype's maximum -- and `patch_normalize` then standardises
         # each sample, so each tile here; skipping either hands the model off-distribution input
-        # that is still scored without complaint.
+        # that is still scored without complaint. The same holds for `normalize_clip: false`, a
+        # window that clips nothing; a miao that predates the option clips every window.
         if self.volume.normalize:
             out = normalize(resampled, np.dtype(block.dtype),
-                            self.volume.normalize_min, self.volume.normalize_max)
+                            self.volume.normalize_min, self.volume.normalize_max,
+                            clip=getattr(self.volume, "normalize_clip", True))
         else:
             out = resampled.astype(np.float32, copy=False)
         if self.volume.patch_normalize:
