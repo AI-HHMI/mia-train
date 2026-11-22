@@ -331,11 +331,12 @@ def prefix_copies(grid: Sequence[int], prefix: int, group: int = PREFIX_GROUP) -
     """How many copies of the prefix's key block the sliding kernel attends to (`PREFIX_GROUP`)."""
     if not prefix:
         return 0
-    tiles = math.prod(g // t for g, t in zip(grid, sliding_tile(grid), strict=True))
+    # A list, not a generator: `torch.compile` cannot trace `math.prod` over one, and the graph
+    # break it leaves keeps an activation-checkpointed block from being compiled at all.
+    tiles = math.prod([g // t for g, t in zip(grid, sliding_tile(grid), strict=True)])
     return -(-tiles // group)
 
 
-@functools.lru_cache(maxsize=32)
 def sliding_block_mask(
     grid: tuple[int, ...],
     window: tuple[int, ...],
@@ -352,8 +353,8 @@ def sliding_block_mask(
     one, is `prefix_copies` *partial* blocks in front of the grid's, one per `group` query tiles,
     whose padding the predicate masks out.
     Built from the geometry rather than by evaluating the predicate on every (query, key) pair --
-    `create_block_mask`'s way, which at a 2048-cube crop would be 4e12 evaluations -- and cached,
-    because it depends only on its arguments, which a run repeats every layer and every step.
+    `create_block_mask`'s way, which at a 2048-cube crop would be 4e12 evaluations. It depends
+    only on its arguments, which a run repeats every layer and every step: `_BLOCK_MASKS` keeps it.
     """
     tile = sliding_tile(grid)
     volume = math.prod(tile)
@@ -397,6 +398,27 @@ def sliding_block_mask(
         mask_mod=_tile_box_mask_mod(tuple(grid), tuple(window), tile, prefix, copies, group),
         seq_lengths=(cells, copies * volume + cells),
     )
+
+
+#: Every block mask built so far. A compiled model reads its mask from here: `torch.compile` can
+#: take one out of a dict it guards on, but not out of the return value of a call.
+_BLOCK_MASKS: dict[tuple, BlockMask] = {}
+
+
+@torch.compiler.assume_constant_result
+def _block_mask_key(
+    grid: tuple[int, ...], window: tuple[int, ...], prefix: int, device: torch.device, group: int
+) -> tuple:
+    """Make sure `_BLOCK_MASKS` holds this block mask, and return its key there.
+
+    `torch.compile` calls this for real while tracing, so the mask is built outside the graph.
+    Built inside it, the mask is rebuilt in every layer, and FlashAttention-4's backward refuses
+    the index lists it then gets when a whole block compiles as one graph.
+    """
+    key = (grid, window, prefix, str(device), group)
+    if key not in _BLOCK_MASKS:
+        _BLOCK_MASKS[key] = sliding_block_mask(grid, window, prefix, device, group)
+    return key
 
 
 @functools.cache
@@ -484,9 +506,8 @@ def sliding_window_attention(
 
         grid_key, grid_value = with_prefix(key, grid_key), with_prefix(value, grid_value)
 
+    block_mask = _BLOCK_MASKS[_block_mask_key(tuple(grid), window, prefix, query.device, group)]
     compiling = torch.compiler.is_compiling()
-    build = sliding_block_mask.__wrapped__ if compiling else sliding_block_mask
-    block_mask = build(tuple(grid), window, prefix, query.device, group)
     kernel = _compiled_flex_attention() if query.is_cuda and not compiling else flex_attention
     options = _kernel_options(grid_query, volume)
     attended = kernel(

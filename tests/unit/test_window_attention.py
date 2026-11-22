@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
+from engine.activation_checkpoint import apply_activation_checkpointing
 from layers.common import window_attention
 from layers.common.attention import SelfAttention as CommonSelfAttention
 from layers.common.rope import AxialRotaryEmbedding
@@ -702,6 +703,18 @@ def test_sliding_models_run_and_cost_what_their_windows_attend_to(build, volume,
         features = sliding.patch_features(x)[0]
         assert features.shape == blocky.patch_features(x)[0].shape
         assert not torch.allclose(features, blocky.patch_features(x)[0])
+
+
+@pytest.mark.unit
+def test_a_checkpointed_sliding_block_compiles_as_one_graph():
+    """`torch.compile` takes an activation-checkpointed block as one graph or not at all: a graph
+    break inside it (`prefix_copies` had one) makes the whole block run uncompiled, silently."""
+    model = _dino(attn_window=2, attn_window_mode="sliding")
+    apply_activation_checkpointing(model)
+    # `fullgraph` turns a graph break into an error; the eager backend traces without compiling.
+    compiled = torch.compile(model.patch_features, fullgraph=True, backend="eager")
+    with torch.no_grad():  # FlexAttention has no backward on CPU, and refuses inputs that need one
+        assert compiled(torch.randn(1, 1, 32, 32, 32))[0].shape == (1, 64, 32)
 
 
 @pytest.mark.unit

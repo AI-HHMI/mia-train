@@ -15,6 +15,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from engine.activation_checkpoint import apply_activation_checkpointing
 from layers.common import window_attention
 from layers.common.window_attention import PREFIX_GROUP, sliding_tile, sliding_window_attention
 from models.dinov3_vit3d import DinoVisionTransformer3D
@@ -94,7 +95,8 @@ def test_fused_kernel_matches_masked_attention_forward_and_backward(
 
 
 def test_a_sliding_model_compiles_to_what_it_computes_eagerly():
-    """The enclosing `torch.compile` traces the block mask and the kernel into its own graph.
+    """The enclosing `torch.compile` traces the kernel into its own graph; the block mask is a
+    constant to it.
 
     A 16^3 grid of patches: 16 key blocks of 8 x 8 x 4 tokens, more than a tile's box holds (12).
     """
@@ -108,5 +110,24 @@ def test_a_sliding_model_compiles_to_what_it_computes_eagerly():
     eager = model.patch_features(volume)[0]
     compiled = torch.compile(model.patch_features)(volume)[0]
     assert (eager - compiled).abs().max().item() < 1e-3
+    compiled.square().mean().backward()
+    assert all(p.grad is not None for n, p in model.named_parameters() if n != "mask_token")
+
+
+def test_a_checkpointed_sliding_model_compiles_and_trains_in_half_precision():
+    """Activation checkpointing compiles each block as one graph, and bf16 puts FlexAttention on
+    FlashAttention-4 where it is installed: its backward takes a block mask only from outside
+    the graph. `fullgraph` because a graph break would leave the blocks uncompiled, silently."""
+    torch.manual_seed(0)
+    model = DinoVisionTransformer3D(
+        img_size=128, patch_size=8, in_chans=1, embed_dim=128, depth=2, num_heads=2,
+        n_storage_tokens=2, pos_embed_rope_dtype="fp32", attn_window=4, attn_window_mode="sliding",
+    ).cuda()
+    apply_activation_checkpointing(model)
+    volume = torch.randn(2, 1, 128, 128, 128, device="cuda")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        eager = model.patch_features(volume)[0].float()
+        compiled = torch.compile(model.patch_features, fullgraph=True)(volume)[0].float()
+    assert (eager - compiled).abs().max().item() < 3e-2 * max(1.0, eager.abs().max().item())
     compiled.square().mean().backward()
     assert all(p.grad is not None for n, p in model.named_parameters() if n != "mask_token")
