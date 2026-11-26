@@ -45,8 +45,8 @@ geometry are then all in those voxels, and level 0 is the identity.
 the volume's storage axis order, its image level, its *label* level -- which is not the same rung
 (zebrafish labels are 16x16x30 nm against an 8x8x7.5 nm image) -- and the label's own channel axis
 where it has one. That is the same transform chain the prediction went through, and duplicating it
-in the scorer would be a second chance to get it wrong in a way no test compares. It maps boxes
-between the two arrays without their levels' origins, so above image level 0 it is refused.
+in the scorer would be a second chance to get it wrong in a way no test compares. Each output voxel
+takes the label stored under its center, found through both levels' voxel sizes and origins.
 
 Every geometric value taken from miao is in **storage** axis order (`img_spatial_axes`), not the
 config's `output_axes`: miao permutes the config's xyz box into the store's zyx where they differ,
@@ -125,26 +125,6 @@ def resample_image(block: np.ndarray, target: tuple[int, ...]) -> np.ndarray:
         F.interpolate(tensor, size=target, mode="trilinear", align_corners=False)
         .squeeze(0).squeeze(0).numpy()
     )
-
-
-def resample_labels(block: np.ndarray, target: tuple[int, ...]) -> np.ndarray:
-    """Nearest to `target` by index map: each output voxel takes the source voxel under its centre.
-
-    `((2i + 1) * s) // (2t)`, i.e. floor((i + 0.5) * s / t) -- the voxel an output voxel's centre
-    falls in, where the trilinear image resampling samples (align_corners=False). `i * s // t`, as
-    this was, takes the first source voxel an output voxel overlaps instead, which by any
-    non-integer ratio puts labels 0.4-0.5 output voxels (up to 1) behind the image.
-
-    By index map rather than through `F.interpolate`, whose float32 round trip cannot represent an
-    id above 2**24.
-    """
-    if tuple(block.shape) == target:
-        return block
-    index = [
-        np.minimum(((2 * np.arange(t) + 1) * s) // (2 * t), s - 1).astype(np.int64)
-        for t, s in zip(target, block.shape, strict=True)
-    ]
-    return block[np.ix_(*index)]
 
 
 def normalize(
@@ -526,36 +506,23 @@ class VolumeGrid:
             out = patch_normalize(out)
         return out
 
-    def check_ground_truth_readable(self) -> None:
-        """Refuse a ground truth this lattice cannot place; callable before anything is predicted.
-
-        `read_ground_truth` converts boxes between image and label voxels by voxel size alone,
-        which holds where both sit on level-0 origins. Above level 0 the read level has an origin
-        of its own, and the truth would come back shifted against the tiles.
-        """
-        if self.image_level != 0:
-            raise SystemExit(
-                f"volume {self.volume.name!r} is read at image level {self.image_level}, where the "
-                "ground truth cannot be placed on the lattice. Predict with --no-truth; a task "
-                "scored against the store's own labels (CellMap's semantic tasks) needs none."
-            )
-
     def read_ground_truth(self) -> np.ndarray:
-        """The whole aligned region's labelling, on the output lattice, as int64.
+        """The whole aligned region's labeling, on the output lattice, as int64.
 
-        The label pyramid is resolved independently of the image's: zebrafish labels sit at
-        16x16x30 nm against an 8x8x7.5 nm image, so the same physical box is a different number of
-        voxels in each. The box is therefore converted through *physical* coordinates rather than by
-        assuming the two arrays share a lattice.
+        Each output voxel takes the label stored under its center. The center is located in miao's
+        frame, as the tiles are: voxel i of the image level sits at reference coordinate
+        `i * factor - offset`, and reference coordinate r at label index `(r + offset) / factor`,
+        with the label level's own factor and offset. So the labels need not share the image's
+        level, voxel size or origin (zebrafish labels are 16x16x30 nm against an 8x8x7.5 nm image),
+        and the image may be read above level 0. The labels are looked up by index: interpolating
+        them would round ids above 2**24 through float32.
         """
-        self.check_ground_truth_readable()
         if self.volume.label_key is None:
             raise SystemExit(
                 f"volume {self.volume.name!r} has no label_key, so there is no ground truth to "
                 "write beside the prediction."
             )
         info = self.info
-        label_voxel = [float(v) for v in info.lbl_level_voxels[self.label_level]]
         label_axes: str = info.lbl_spatial_axes
         if label_axes != self.axes:
             raise SystemExit(
@@ -571,16 +538,27 @@ class VolumeGrid:
             channel_axis = info.lbl_axes.index("c")
             shape.pop(channel_axis)
 
+        label_factor = info.scales.label_relative_scale_factors[0]
+        label_offset = info.scales.label_center_offsets[0]
         window: list[Any] = []
-        native = self.native_box()
-        for axis, (low, high) in enumerate(native):
-            start = int(np.floor(low * self.image_voxel[axis] / label_voxel[axis] + 1e-6))
-            stop = int(np.ceil(high * self.image_voxel[axis] / label_voxel[axis] - 1e-6))
-            start = max(0, min(start, shape[axis] - 1))
-            stop = max(start + 1, min(stop, shape[axis]))
-            window.append(slice(start, stop))
+        lookup: list[np.ndarray] = []
+        for axis, (low, high) in enumerate(self.native_box()):
+            count = self.output_shape[axis]
+            # Output voxel centers in voxels of the image level, where voxel i is centered at i.
+            centers = low - 0.5 + (2 * np.arange(count) + 1) * (high - low) / (2 * count)
+            reference = centers * self.level_factor[axis] - self.level_offset[axis]
+            # A center on the face between two label voxels takes the upper one, as miao's does.
+            stored = np.floor(
+                (reference + float(label_offset[axis])) / float(label_factor[axis]) + 0.5 + 1e-9
+            ).astype(np.int64)
+            # A label array that ends a partial voxel short of the image: its last voxel serves.
+            stored = np.clip(stored, 0, shape[axis] - 1)
+            window.append(slice(int(stored[0]), int(stored[-1]) + 1))
+            lookup.append(stored - stored[0])
         if channel_axis is not None:
             window.insert(channel_axis, 0)
 
-        block = np.asarray(handle[tuple(window)])
-        return resample_labels(block.astype(np.int64), self.output_shape)
+        block = np.asarray(handle[tuple(window)]).astype(np.int64)
+        if any(index[-1] != len(index) - 1 for index in lookup):
+            block = block[np.ix_(*lookup)]
+        return block

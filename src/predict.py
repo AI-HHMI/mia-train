@@ -471,8 +471,6 @@ def run_volume(
     """
     grid = VolumeGrid(config, name, resolve_patch(config, resolved, name, patch_override),
                       cover_box=cover_box)
-    if write_truth and block is None:
-        grid.check_ground_truth_readable()          # before the prediction, not after it
     geometry = ome_geometry(grid)
 
     if block is not None:

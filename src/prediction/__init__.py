@@ -32,7 +32,6 @@ from .grid import (
     aligned_tiling,
     normalize,
     resample_image,
-    resample_labels,
     storage_axes_of,
 )
 from .types import VolumePrediction, VolumePredictor
@@ -49,7 +48,6 @@ __all__ = [
     "normalize",
     "predict_volume",
     "resample_image",
-    "resample_labels",
     "select_predictor",
     "storage_axes_of",
 ]

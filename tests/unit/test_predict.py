@@ -23,7 +23,7 @@ import pytest
 import torch
 
 from prediction.dense import blend_weight
-from prediction.grid import aligned_tiling, normalize, resample_labels
+from prediction.grid import aligned_tiling, normalize
 
 pytestmark = pytest.mark.unit
 
@@ -98,19 +98,6 @@ def test_a_region_smaller_than_one_patch_is_refused():
 # ----------------------------------------------------------------- resampling and normalisation
 
 
-def test_label_resampling_preserves_large_ids():
-    """The failure this avoids: float32 cannot hold an id above 2**24.
-
-    miao's nearest path casts to float32, which is how a store with tens of thousands of instances
-    can deliver one per patch while the tensor is still int64.
-    """
-    big = np.array([[[2**40 + 1, 2**40 + 2]]], dtype=np.int64)
-    out = resample_labels(big, (1, 1, 4))
-    assert set(out.ravel().tolist()) == {2**40 + 1, 2**40 + 2}
-    # For contrast: the float32 route collapses them into one id.
-    assert len(set(np.float32(big).astype(np.int64).ravel().tolist())) == 1
-
-
 def _write_slabs(root: Path, key: str, dtype: str, offset: int) -> None:
     """A (z, y, x) array at 1 nm voxels holding slabs along z four voxels thick, each its index
     plus `offset`, in the OME-NGFF layout `VolumeGrid` opens (level path `s0`)."""
@@ -173,6 +160,93 @@ def test_ground_truth_lines_up_with_the_tiles_the_model_sees(tmp_path, resolutio
             f"tile at {native}: {(~right).mean():.0%} of the truth names another slab than the "
             "tile shows there"
         )
+
+
+def test_ground_truth_keeps_ids_that_float32_cannot_hold(tmp_path):
+    """Labels are looked up by index, never interpolated: float32 cannot hold an id above 2**24.
+
+    At 1.5 nm on a 1 nm store every output voxel takes a stored voxel of its own choosing, and the
+    ids must come through exact. A float32 round trip, how miao's nearest path once resampled
+    labels, turns a store of tens of thousands of instances into one.
+    """
+    from miao.config import MiaoConfig
+
+    from prediction.grid import VolumeGrid
+
+    _write_slabs(tmp_path, "raw", "float32", 0)
+    _write_slabs(tmp_path, "labels/seg", "uint64", 2**40)
+    config = MiaoConfig(
+        volumes=[{"name": "slabs", "path": str(tmp_path), "image_key": "raw", "format": "zarr2",
+                  "label_key": "labels/seg", "bounding_box": [[0, 32], [0, 32], [0, 96]]}],
+        resolutions=[[1.5] * 3], output_axes="lcxyz", patch_size=[8, 8, 8],
+    )
+    truth = VolumeGrid(config, "slabs", [8, 8, 8]).read_ground_truth()
+    ids = np.unique(truth)
+    assert truth.dtype == np.int64 and len(ids) > 1
+    assert set(ids.tolist()) <= {2**40 + slab for slab in range(24)}
+    # For contrast: the float32 route collapses them into one id.
+    assert len(set(np.float32(ids).astype(np.int64).tolist())) == 1
+
+
+def _write_label_levels(root: Path, key: str, levels: list[tuple[str, int, float]]) -> None:
+    """Labels for the slab pattern of `_write_slabs`, one array per `(name, factor, translation)`.
+
+    A level's voxel is `factor` nm wide and its first voxel is centered at `translation` nm, on
+    the frame where the 1 nm image's voxel j is centered at j nm. It holds 1000 plus the slab
+    under its center, where slab k spans [4k - 0.5, 4k + 3.5) nm along z.
+    """
+    import json
+
+    import zarr
+    from zarr.storage import LocalStore
+
+    group = zarr.open_group(LocalStore(str(root)), mode="a", zarr_format=2)
+    for part in key.split("/"):
+        group = group[part] if part in group else group.create_group(part)
+    datasets = []
+    for name, factor, translation in levels:
+        shape = (96 // factor, 32 // factor, 32 // factor)
+        centers = translation + np.arange(shape[0]) * factor
+        slabs = np.floor((centers + 0.5) / 4) + 1000
+        array = group.create_array(name, shape=shape, chunks=shape, dtype="uint16")
+        array[:] = np.broadcast_to(slabs[:, None, None], shape).astype("uint16")
+        transforms: list[dict[str, Any]] = [{"type": "scale", "scale": [float(factor)] * 3}]
+        if translation:
+            transforms.append({"type": "translation", "translation": [translation] * 3})
+        datasets.append({"path": name, "coordinateTransformations": transforms})
+    (root / key / ".zattrs").write_text(json.dumps({"multiscales": [{
+        "version": "0.4",
+        "axes": [{"name": a, "type": "space", "unit": "nanometer"} for a in "zyx"],
+        "datasets": datasets,
+    }]}))
+
+
+def test_ground_truth_from_coarser_labels_follows_their_own_origin(tmp_path):
+    """Labels at 2 nm under a 1 nm image, each label voxel over two image voxels: the zebrafish
+    layout (16x16x30 nm labels on an 8x8x7.5 nm image), with a box that starts inside a label voxel.
+
+    The truth must name, at every output voxel, the slab the tile shows there. The reader once
+    scaled the box by the two voxel sizes and spread the label block evenly over it. A box that did
+    not start on a label voxel's face then put up to one label voxel of truth in the wrong place.
+    """
+    from miao.config import MiaoConfig
+
+    from prediction.grid import VolumeGrid
+
+    _write_slabs(tmp_path, "raw", "float32", 0)
+    _write_label_levels(tmp_path, "labels/seg", [("s0", 2, 0.5)])
+    config = MiaoConfig(
+        volumes=[{"name": "slabs", "path": str(tmp_path), "image_key": "raw", "format": "zarr2",
+                  "label_key": "labels/seg", "bounding_box": [[0, 32], [0, 32], [5, 93]]}],
+        resolutions=[[1.0] * 3], output_axes="lcxyz", patch_size=[8, 8, 8],
+    )
+    grid = VolumeGrid(config, "slabs", [8, 8, 8])
+    assert grid.image_level == 0 and grid.native_box()[0] == [5, 93]      # z: label voxel 2 is cut
+    truth = grid.read_ground_truth() - 1000
+    handle = grid.image_handle()
+    for native, out in grid.tiles:
+        label = truth[tuple(slice(o, o + p) for o, p in zip(out, grid.patch, strict=True))]
+        assert np.array_equal(label, grid.read_image(handle, native)), native
 
 
 def _write_two_level_slabs(root: Path) -> None:
@@ -251,6 +325,36 @@ def test_a_coarser_level_is_read_as_miao_reads_it_and_placed_where_it_came_from(
 
     attrs = shared_attrs(grid, tmp_path, 0, tmp_path / "data.yaml")
     assert attrs["image_level"] == 1 and attrs["scale"] == [0.5, 0.5, 0.5]
+
+
+@pytest.mark.parametrize("label_levels", [
+    # The image's own pyramid, as CREMI's labels have it: both are read at level 1.
+    [("s0", 1, 0.0), ("s1", 2, 0.5)],
+    # Labels stored at level 0 only: read there, under an image read at level 1.
+    [("s0", 1, 0.0)],
+])
+def test_ground_truth_is_placed_under_an_image_read_above_level_zero(tmp_path, label_levels):
+    """A 1 nm store predicted at 2 nm reads image level 1, whose voxels start half a level-0 voxel
+    in. The truth must name, at every output voxel, the slab the tile shows there, whichever level
+    the labels are read at. The reader once refused every image level above 0.
+    """
+    from miao.config import MiaoConfig
+
+    from prediction.grid import VolumeGrid
+
+    _write_two_level_slabs(tmp_path)
+    _write_label_levels(tmp_path, "labels/seg", label_levels)
+    volume = {"name": "slabs", "path": str(tmp_path), "image_key": "raw", "format": "zarr2",
+              "label_key": "labels/seg", "bounding_box": [[3, 93], [1, 31], [0, 32]]}
+    config = MiaoConfig(volumes=[volume], resolutions=[[2.0] * 3], output_axes="lczyx",
+                        patch_size=[8, 8, 8])
+    grid = VolumeGrid(config, "slabs", [8, 8, 8])
+    assert grid.image_level == 1 and grid.label_level == len(label_levels) - 1
+    truth = grid.read_ground_truth() - 1000
+    handle = grid.image_handle()
+    for native, out in grid.tiles:
+        label = truth[tuple(slice(o, o + p) for o, p in zip(out, grid.patch, strict=True))]
+        assert np.array_equal(label, grid.read_image(handle, native)), native
 
 
 def test_normalisation_follows_the_volume_not_the_dtype():
@@ -867,10 +971,6 @@ def test_without_truth_only_the_prediction_is_written(tmp_path, monkeypatch):
     class _Grid:
         rank = 3
         reads = 0
-        checks = 0
-
-        def check_ground_truth_readable(self):
-            _Grid.checks += 1
 
         def read_ground_truth(self):
             _Grid.reads += 1
@@ -891,10 +991,9 @@ def test_without_truth_only_the_prediction_is_written(tmp_path, monkeypatch):
            torch.device("cpu"), None)
 
     predict.run_volume(*run, write_truth=False)
-    assert written == [tmp_path / "v.zarr"] and _Grid.reads == 0 and _Grid.checks == 0
+    assert written == [tmp_path / "v.zarr"] and _Grid.reads == 0
     predict.run_volume(*run)
     assert written[1:] == [tmp_path / "v.zarr", tmp_path / "v.gt.zarr"] and _Grid.reads == 1
-    assert _Grid.checks == 1                # the level check runs before the prediction
 
 
 @pytest.mark.unit
@@ -1204,19 +1303,6 @@ def test_a_coarser_level_is_tiled_in_its_own_voxels_inside_the_box(offset, expec
             low, high = FakeInfo.bounding_box[axis]
             assert low - 0.5 <= 2 * o - offset - 1 + 1e-9
             assert 2 * (o + grid.read[axis]) - offset - 1 <= high - 0.5 + 1e-9
-
-
-def test_ground_truth_is_refused_above_level_zero():
-    """Its reader maps boxes by voxel size alone, which only holds on level-0 origins."""
-    from prediction.grid import VolumeGrid
-
-    grid = VolumeGrid.__new__(VolumeGrid)
-    grid.image_level = 1
-    grid.volume = SimpleNamespace(name="fine-store", label_key="labels/seg")
-    with pytest.raises(SystemExit, match="image level 1.*--no-truth"):
-        grid.check_ground_truth_readable()
-    with pytest.raises(SystemExit, match="--no-truth"):
-        grid.read_ground_truth()
 
 
 def test_every_volume_in_the_config_is_predicted_unless_one_is_named():
