@@ -15,7 +15,7 @@ from data.registry import DataRegistry
 
 def _config(volume: Path, **overrides: object) -> dict:
     config = {
-        "volumes": [{"name": "test", "path": str(volume), "image_key": "raw"}],
+        "volumes": [{"name": "test", "path": str(volume), "image_key": "raw", "format": "zarr2"}],
         # The 64^3 fixture's level voxel sizes are [1,1,1], [2,2,2], [4,4,4], so these
         # resolutions map exactly onto pyramid levels 0 and 1.
         "resolutions": [[1, 1, 1], [2, 2, 2]],

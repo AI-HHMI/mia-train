@@ -490,10 +490,10 @@ class VolumeGrid:
         path = Path(self.volume.path) / key / f"s{level}"
         if not self.fixed_axes:
             # The call the installed miao accepts whether or not it knows `fixed_axes`.
-            return open_store(path, self.volume.zarr_version, self.context)
+            return open_store(path, self.volume.format, self.context)
         meta = self.info.image_meta if key == self.volume.image_key else self.info.label_meta
         return open_store(
-            path, self.volume.zarr_version, self.context, meta.scales[level].fixed_index
+            path, self.volume.format, self.context, meta.scales[level].fixed_index
         )
 
     def image_handle(self) -> Any:

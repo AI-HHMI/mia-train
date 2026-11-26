@@ -77,7 +77,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/data/exm-mouse-liconn-ExPID82-1/crop-002_sub.zarr"
     image_key: "raw"
     label_key: "labels/proofread-cell-agglom-dense-v20240123"
-    zarr_version: "zarr3"
+    format: "zarr3"
     resolutions: [[9.709, 9.709, 12.95]]
     bounding_box: [[15, 6963], [15, 8615], [15, 1066]]
     weight: 1.0

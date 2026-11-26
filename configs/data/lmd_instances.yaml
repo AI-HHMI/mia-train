@@ -77,7 +77,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/data/em-zebrafish-fish2/crop-003_quadcube1_x23908_y18314_z0.zarr"
     image_key: "raw"
     label_key: "labels/proofread-cell-seg230927"
-    zarr_version: "zarr3"
+    format: "zarr3"
     resolutions: [[8.0, 8.0, 7.5]]
     bounding_box: [[0, 2000], [0, 2000], [0, 1364]]
     weight: 1.0
@@ -88,7 +88,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/data/em-zebrafish-fish2/crop-001_doublecube1_x52000_y42500_z0.zarr"
     image_key: "raw"
     label_key: "labels/proofread-cell-seg230927"
-    zarr_version: "zarr3"
+    format: "zarr3"
     resolutions: [[8.0, 8.0, 7.5]]
     bounding_box: [[0, 2000], [0, 2000], [0, 2112]]
     weight: 1.0
@@ -99,7 +99,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/data/exm-mouse-liconn-cortex-20250822_ExPID09_2ndGel_30percentSucrose-Glycerol_40XW_003/crop-001.zarr"
     image_key: "raw"
     label_key: "labels/manual_gt-cell-final"
-    zarr_version: "zarr3"
+    format: "zarr3"
     resolutions: [[9.999, 9.999, 25.0]]
     bounding_box: [[0, 1744], [0, 1760], [0, 277]]
     weight: 1.0
@@ -110,7 +110,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/data/exm-drosophila-flyliconn-FlyID10-20250923_2ndGel_PBS_MES_B1_Atto488_40XW_002/crop-001_normalized.zarr"
     image_key: "raw"
     label_key: "labels/manual_gt-cell-combined"
-    zarr_version: "zarr2"
+    format: "zarr2"
     resolutions: [[10.16, 10.16, 25.0]]
     bounding_box: [[224, 2248], [320, 2264], [96, 735]]
     weight: 0.25
@@ -121,7 +121,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/data/em-mouse-MICrONS-minnie65/crop-001.zarr"
     image_key: "raw"
     label_key: "labels/proofread-cell-seg_m1300"
-    zarr_version: "zarr3"
+    format: "zarr3"
     resolutions: [[8.0, 8.0, 40.0]]
     bounding_box: [[0, 8192], [0, 8192], [0, 1024]]
     weight: 1.0

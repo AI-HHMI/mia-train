@@ -52,7 +52,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/dev/nisb/base/train/seed0.zarr"
     image_key: "raw"
     label_key: "labels/public_gt-cell-nisb"
-    zarr_version: "zarr3"
+    format: "zarr3"
     weight: 0.2
     normalize: true   # uint8 on disk, so this maps to [0, 1] by dtype max
 
@@ -60,7 +60,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/dev/nisb/base/train/seed1.zarr"
     image_key: "raw"
     label_key: "labels/public_gt-cell-nisb"
-    zarr_version: "zarr3"
+    format: "zarr3"
     weight: 0.2
     normalize: true
 
@@ -68,7 +68,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/dev/nisb/base/train/seed2.zarr"
     image_key: "raw"
     label_key: "labels/public_gt-cell-nisb"
-    zarr_version: "zarr3"
+    format: "zarr3"
     weight: 0.2
     normalize: true
 
@@ -76,7 +76,7 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/dev/nisb/base/train/seed3.zarr"
     image_key: "raw"
     label_key: "labels/public_gt-cell-nisb"
-    zarr_version: "zarr3"
+    format: "zarr3"
     weight: 0.2
     normalize: true
 
@@ -84,6 +84,6 @@ volumes:
     path: "/groups/miaai/miaai/lmd-v0.0.1/dev/nisb/base/train/seed4.zarr"
     image_key: "raw"
     label_key: "labels/public_gt-cell-nisb"
-    zarr_version: "zarr3"
+    format: "zarr3"
     weight: 0.2
     normalize: true

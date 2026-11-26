@@ -152,7 +152,7 @@ def test_ground_truth_lines_up_with_the_tiles_the_model_sees(tmp_path, resolutio
     _write_slabs(tmp_path, "raw", "float32", 0)
     _write_slabs(tmp_path, "labels/seg", "uint16", 1000)
     config = MiaoConfig(
-        volumes=[{"name": "slabs", "path": str(tmp_path), "image_key": "raw",
+        volumes=[{"name": "slabs", "path": str(tmp_path), "image_key": "raw", "format": "zarr2",
                   "label_key": "labels/seg", "bounding_box": [[0, 32], [0, 32], [0, 96]]}],
         resolutions=[[resolution] * 3], output_axes="lcxyz", patch_size=[8, 8, 8],
     )
@@ -219,7 +219,7 @@ def test_a_coarser_level_is_read_as_miao_reads_it_and_placed_where_it_came_from(
     from prediction.grid import VolumeGrid
 
     _write_two_level_slabs(tmp_path)
-    volume = {"name": "slabs", "path": str(tmp_path), "image_key": "raw",
+    volume = {"name": "slabs", "path": str(tmp_path), "image_key": "raw", "format": "zarr2",
               "bounding_box": [[3, 93], [1, 31], [0, 32]]}
     config = MiaoConfig(volumes=[volume], resolutions=[[2.0] * 3], output_axes="lczyx",
                         patch_size=[8, 8, 8])
@@ -290,7 +290,7 @@ def test_an_unclipped_window_reaches_the_reader_as_it_reaches_miao(tmp_path):
     if "normalize_clip" not in VolumeConfig.model_fields:
         pytest.skip("this miao has no normalize_clip")
     _write_slabs(tmp_path, "raw", "uint16", 0)          # slabs along z holding 0 .. 23
-    volume = {"name": "slabs", "path": str(tmp_path), "image_key": "raw",
+    volume = {"name": "slabs", "path": str(tmp_path), "image_key": "raw", "format": "zarr2",
               "bounding_box": [[0, 96], [0, 32], [0, 32]],
               "normalize_min": 8.0, "normalize_max": 16.0, "normalize_clip": False}
     config = MiaoConfig(volumes=[volume], resolutions=[[1.0] * 3], output_axes="lczyx",
@@ -451,7 +451,7 @@ def _timeseries_config(fixed_axes: dict[str, Any]) -> Any:
     return miao_config.MiaoConfig(
         volumes=[{
             "name": "timeseries", "path": str(TIMESERIES), "image_key": "raw",
-            "label_key": TIMESERIES_LABEL, "zarr_version": "zarr3", "fixed_axes": fixed_axes,
+            "label_key": TIMESERIES_LABEL, "format": "zarr3", "fixed_axes": fixed_axes,
             "bounding_box": [[0, 152], [0, 508], [0, 1466]],
         }],
         resolutions=[[200, 108, 108]], output_axes="lczyx", patch_size=[64, 128, 128],
@@ -844,7 +844,8 @@ def test_volumes_without_labels_need_no_truth_and_are_told_before_the_model_load
     config = tmp_path / "unlabeled.yaml"
     config.write_text(yaml.safe_dump({
         "resolutions": [[8.0, 8.0, 8.0]], "output_axes": "lczyx", "patch_size": [64, 64, 64],
-        "volumes": [{"name": "a", "path": str(tmp_path / "a.zarr"), "image_key": "raw"}],
+        "volumes": [{"name": "a", "path": str(tmp_path / "a.zarr"), "image_key": "raw",
+                     "format": "zarr2"}],
     }))
     argv = ["predict.py", str(tmp_path / "no_run"), "--data-config", str(config),
             "--out", str(tmp_path / "out")]
