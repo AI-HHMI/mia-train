@@ -121,6 +121,11 @@ class ViT3D(BaseModel):
         """Number of values in one patch, i.e. the width of a per-patch reconstruction."""
         return int(math.prod(self.patch_size)) * self.in_channels
 
+    @property
+    def in_chans(self) -> int:
+        """`in_channels` under the name the DINOv3 models give it, which the dense heads read."""
+        return self.in_channels
+
     def checkpointable_modules(self) -> tuple[nn.Module, ...]:
         """The transformer blocks: repeated, sequence-length-sized, and cheap to rerun."""
         return tuple(self.blocks)
@@ -151,6 +156,15 @@ class ViT3D(BaseModel):
         Coordinates come back with the tokens because position now lives in attention rather than in
         the token values, so anything that reorders or drops tokens has to carry them along in step.
         Returning them together makes that hard to forget, and matches `MuViT3D.embed`.
+        """
+        return self._embed(x)
+
+    def _embed(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """`embed`, for a method of this class that is an FSDP entry point itself.
+
+        Inside an algorithm the model is a nested FSDP unit, which frees its gathered weights when
+        an entry point returns. `embed` is one, so a method that needs the weights after embedding
+        must not go through it.
         """
         if x.shape[1:] != (self.in_channels, *self.img_size):
             raise ValueError(
@@ -199,6 +213,24 @@ class ViT3D(BaseModel):
         tokens, coords = self.embed(x)
         return self.encode(tokens, coords, self.grid_size), self.grid_size
 
+    def layer_patch_features(
+        self, x: torch.Tensor, layers: Sequence[int]
+    ) -> tuple[list[torch.Tensor], tuple[int, ...]]:
+        """(B, C, D, H, W) -> the patch features after each block in `layers`, and their grid.
+
+        For a head that reads intermediate layers (UNETR's skip connections). Every taken block's
+        output passes the final norm, as in `DinoVisionTransformer3D.layer_patch_features`, so the
+        last block's features are exactly what `patch_features` returns.
+        """
+        wanted = [int(layer) for layer in layers]
+        tokens, coords = self._embed(x)  # not `embed`: see `_embed`
+        taken: dict[int, torch.Tensor] = {}
+        for index, block in enumerate(self.blocks):
+            tokens = block(tokens, coords, self.grid_size)
+            if index in wanted:
+                taken[index] = self.norm(tokens)
+        return [taken[layer] for layer in wanted], self.grid_size
+
     def patchify(self, volumes: torch.Tensor) -> torch.Tensor:
         """(B, C, D, H, W) -> (B, num_patches, patch_volume), matching the encoder's grid.
 
@@ -219,8 +251,10 @@ class ViT3D(BaseModel):
         return self.encode(tokens, coords, self.grid_size).mean(dim=1)
 
     def extra_forward_methods(self) -> tuple[str, ...]:
-        """`embed` and `encode` are called directly by masked autoencoding, not through forward."""
-        return ("embed", "encode")
+        """`embed` and `encode` are called directly by masked autoencoding, and
+        `layer_patch_features` by a head that reads intermediate layers: none goes through forward.
+        """
+        return ("embed", "encode", "layer_patch_features")
 
     def flops(self, input_shape: tuple[int, ...]) -> int:
         """Rough forward FLOPs for one sample: patch embedding, attention, and MLPs.

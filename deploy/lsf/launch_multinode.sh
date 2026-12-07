@@ -52,17 +52,15 @@ echo "  entrypoint : $ENTRYPOINT"
 # rather than the node's core count -- see the hint sheet on layered threading.
 # NCCL_DEBUG defaults to WARN so a fabric problem is visible without INFO's per-rank flood; set
 # NCCL_DEBUG=INFO in the environment to confirm which transport was selected.
+# PYTHONPATH is written into the command: blaunch starts a fresh shell on every node. Without it
+# the workers import the installed miao, not the pinned one, and die in MiaoConfig validation,
+# which reads as a config error. No comments inside the block below: the node's shell would run
+# any backticked word in them.
 REMOTE_CMD=$(cat <<EOF
 cd '$MIA_TRAIN' || exit 1
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
-# Forwarded explicitly: \`blaunch\` starts a fresh shell on every node, so anything the submitting
-# environment set is gone unless it is written into this command. PYTHONPATH is the one that
-# matters -- the NISB data configs need a pinned \`miao\` (they set \`aug_rot\`, which the default
-# build rejects outright), and single-node \`submit.sh\` pins it the same way. Without this the
-# workers die in \`MiaoConfig\` validation before the first step, which reads as a config error
-# rather than as a missing environment.
 export PYTHONPATH='${PYTHONPATH:-}'
 exec '$VENV/bin/torchrun' \
   --nnodes=$NNODES --nproc_per_node=$GPUS_PER_NODE \

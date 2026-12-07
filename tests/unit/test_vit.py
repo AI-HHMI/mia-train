@@ -338,3 +338,27 @@ def test_rejects_a_head_too_small_for_three_axis_rotary():
     # some very narrow toy configurations, so it fails at construction with the fix in the message.
     with pytest.raises(ValueError, match="head_dim 4 cannot cover 3 spatial axes"):
         _tiny(embed_dim=32, num_heads=8)
+
+
+@pytest.mark.unit
+def test_layer_patch_features_ends_in_patch_features():
+    torch.manual_seed(0)
+    model = _tiny(depth=4).eval()
+    volume = torch.randn(2, 1, 16, 16, 16)
+    layers, grid = model.layer_patch_features(volume, [0, 2, 3])
+    tokens, patch_grid = model.patch_features(volume)
+    assert grid == patch_grid == (2, 2, 2)
+    assert len(layers) == 3 and all(t.shape == (2, 8, 32) for t in layers)
+    torch.testing.assert_close(layers[-1], tokens)
+    assert not torch.allclose(layers[0], layers[1])
+
+
+@pytest.mark.unit
+def test_layer_patch_features_is_an_entry_point_for_sharding():
+    # It runs the blocks itself rather than through `encode`, so FSDP must gather for it too.
+    assert "layer_patch_features" in _tiny().extra_forward_methods()
+
+
+@pytest.mark.unit
+def test_in_chans_names_the_input_channels():
+    assert _tiny(in_channels=2).in_chans == 2

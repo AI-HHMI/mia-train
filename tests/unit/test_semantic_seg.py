@@ -44,7 +44,7 @@ def _encoder(kind: str, seed: int) -> torch.nn.Module:
 def _algorithm(
     decoder: str = "interpolate", seed: int = 0, **overrides: Any
 ) -> SemanticSegmentation:
-    """The UNETR head reads intermediate layers, which the DINOv3 model provides and `ViT3D` not."""
+    """The UNETR head needs an encoder layer per x2 stage; the one-block `ViT3D` has too few."""
     encoder = overrides.pop("encoder", "dinov3" if decoder == "unetr" else "vit")
     kwargs: dict[str, Any] = dict(
         input_axes="lcxyz", num_classes=CLASSES, decoder=decoder, ignore_index=IGNORE,
@@ -106,6 +106,28 @@ def test_the_linear_head_learns_nothing_at_voxel_resolution():
     algorithm = _algorithm("linear")
     assert not list(algorithm.decoder_out.parameters())
     assert tuple(algorithm.decoder.weight.shape) == (CLASSES, EMBED, 1, 1, 1)
+
+
+@pytest.mark.unit
+def test_unetr_decoder_reads_a_plain_vit():
+    """`ViT3D` gives the UNETR head its skip layers too, so an encoder pretrained with `mae` can
+    be fine-tuned under it. `test_affinity_seg` checks the same for affinities."""
+    torch.manual_seed(0)
+    encoder = ViT3D(
+        img_size=(CROP, CROP, CROP), patch_size=(PATCH, PATCH, PATCH), in_channels=1,
+        embed_dim=EMBED, depth=4, num_heads=4,
+    )
+    algorithm = SemanticSegmentation(
+        encoder, input_axes="lcxyz", num_classes=CLASSES, decoder="unetr", ignore_index=IGNORE,
+        decoder_widths=(3, 4, 6), decoder_zero_init_output=False,
+    )
+    assert algorithm.skip_layers == (0, 2, 3)
+    metrics = algorithm.training_step(_batch())
+    assert torch.isfinite(metrics["loss"])
+    metrics["loss"].backward()
+    assert algorithm.encoder.patch_embed.weight.grad.abs().sum() > 0, "the encoder is trained"
+    scores = algorithm.logits(torch.rand(2, 1, CROP, CROP, CROP))
+    assert scores.shape == (2, CLASSES, CROP, CROP, CROP)
 
 
 # ---------------------------------------------------------------- what is supervised

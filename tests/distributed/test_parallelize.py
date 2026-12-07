@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 
+from algorithms.base import BaseAlgorithm
 from distributed.parallel_dims import ParallelDims
-from distributed.parallelize import parallelize_model
+from distributed.parallelize import parallelize_algorithm, parallelize_model
 from models.base import BaseModel
 
 
@@ -167,3 +170,57 @@ def test_replicate_rejects_a_model_used_outside_forward(run_distributed):
 @pytest.mark.cpu_dist
 def test_tp_without_plan_raises(run_distributed):
     assert all(run_distributed(_tp_without_plan_raises_worker, world_size=2))
+
+
+
+class _ReadsLayers(BaseAlgorithm):
+    """Reads its model's intermediate layers, as a UNETR head does, and owns a head of its own."""
+
+    def __init__(self, model: BaseModel) -> None:
+        super().__init__(model, None)
+        self.head = nn.Linear(32, 1)
+
+    def training_step(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        model = cast(BaseModel, self.model)  # `nn.Module` attribute lookups are untyped
+        layers, _ = model.layer_patch_features(batch["img"], [0, 2, 3])
+        return {"loss": torch.stack([self.head(layer).pow(2).mean() for layer in layers]).sum()}
+
+    def validation_step(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return self.training_step(batch)
+
+
+def _vit_layer_features_worker(rank: int, world_size: int) -> tuple[bool, bool]:
+    """A ViT3D sharded inside an algorithm, read through `layer_patch_features`."""
+    import copy
+
+    from models.vit import ViT3D
+
+    torch.manual_seed(0)
+    model = ViT3D(
+        img_size=(16, 16, 16), patch_size=(8, 8, 8), in_channels=1,
+        embed_dim=32, depth=4, num_heads=4,
+    )
+    algorithm = _ReadsLayers(model)
+    batch = {"img": torch.randn(2, 1, 16, 16, 16)}
+    expected = float(copy.deepcopy(algorithm).training_step(batch)["loss"])
+
+    dims = ParallelDims(dp_shard=world_size)
+    parallelize_algorithm(algorithm, dims.build_mesh("cpu"), dims)
+    assert isinstance(model.norm.weight, DTensor)  # sharded before anything is called
+    loss = algorithm(batch)["loss"]
+    same = abs(float(loss) - expected) < 1e-5
+    loss.backward()
+    trained = all(
+        dict(model.named_parameters())[name].grad is not None
+        for name in ("patch_embed.weight", "blocks.0.attn.qkv.weight", "norm.weight")
+    )
+    return same, trained
+
+
+@pytest.mark.cpu_dist
+def test_a_sharded_vit_gives_the_layer_features_an_unsharded_one_gives(run_distributed):
+    # Inside an algorithm the model is a nested FSDP unit, which frees its gathered weights
+    # whenever one of its entry points returns. `layer_patch_features` runs the blocks and the
+    # final norm itself, so it must hold the weights until it is done.
+    results = run_distributed(_vit_layer_features_worker, world_size=2)
+    assert all(same and trained for same, trained in results)

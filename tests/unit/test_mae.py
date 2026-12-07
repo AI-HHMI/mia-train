@@ -9,6 +9,7 @@ import torch.utils.data as data
 
 from algorithms.mae import MAE
 from algorithms.registry import AlgorithmRegistry
+from algorithms.simmim import random_mask
 from data.base import BaseDataset
 from models.vit import ViT3D
 
@@ -252,3 +253,95 @@ def test_decoder_is_positioned_by_the_full_patch_grid():
 
     expected = algorithm.encoder.patch_coords(1, torch.device("cpu"))
     assert torch.equal(seen["coords"], expected)
+
+
+# ------------------------------------------------------------------------------- block masking
+
+
+def _blocked(**overrides: Any) -> MAE:
+    """A 4^3 patch grid masked in blocks of 2^3 patches: 8 blocks, half of them hidden."""
+    encoder = ViT3D(
+        img_size=(32, 32, 32), patch_size=(8, 8, 8), in_channels=1,
+        embed_dim=32, depth=2, num_heads=4,
+    )
+    kwargs: dict[str, Any] = dict(
+        input_axes="lzyx", decoder_embed_dim=16, decoder_depth=1, decoder_num_heads=2,
+        mask_ratio=0.5, mask_granularity=2,
+    )
+    kwargs.update(overrides)
+    return MAE(encoder, **kwargs)
+
+
+@pytest.mark.unit
+def test_block_masking_hides_whole_blocks_and_as_many_in_every_sample():
+    algorithm = _blocked()
+    keep_idx, mask, restore = algorithm._block_masking(3, torch.device("cpu"))
+
+    assert keep_idx.shape == (3, 32) and restore.shape == (3, 64)
+    assert torch.equal(mask.sum(dim=1), torch.full((3,), 32.0))
+    # (sample, block, patch within the block): a block is hidden whole or not at all.
+    blocks = mask.reshape(3, 2, 2, 2, 2, 2, 2).permute(0, 1, 3, 5, 2, 4, 6).reshape(3, 8, 8)
+    hidden = blocks.sum(dim=2)
+    assert ((hidden == 0) | (hidden == 8)).all()
+    for row in range(3):
+        visible = torch.nonzero(mask[row] == 0).flatten()
+        assert torch.equal(keep_idx[row], visible), "the kept patches are the visible ones"
+
+
+@pytest.mark.unit
+def test_block_masking_puts_every_token_back_in_its_place():
+    # What `_decode` does with the indices, on integers: the visible tokens followed by the mask
+    # tokens, gathered by `restore`, must land each visible token on its own grid position.
+    algorithm = _blocked()
+    keep_idx, mask, restore = algorithm._block_masking(2, torch.device("cpu"))
+    padded = torch.cat([keep_idx, torch.full((2, 64 - keep_idx.shape[1]), -1)], dim=1)
+    placed = torch.gather(padded, 1, restore)
+    positions = torch.arange(64).expand(2, -1)
+    assert torch.equal(placed[mask == 0], positions[mask == 0])
+    assert (placed[mask == 1] == -1).all()
+
+
+@pytest.mark.unit
+def test_block_masking_draws_the_masks_simmim_draws():
+    # The two algorithms are compared arm against arm, so the same random state must hide the same
+    # blocks in both.
+    algorithm = _blocked()
+    torch.manual_seed(0)
+    _, mask, _ = algorithm._block_masking(4, torch.device("cpu"))
+    torch.manual_seed(0)
+    assert torch.equal(mask.bool(), random_mask((4, 4, 4), 4, 0.5, granularity=2))
+
+
+@pytest.mark.unit
+def test_block_masking_trains():
+    algorithm = _blocked()
+    out = algorithm.training_step({"img": torch.randn(2, 1, 32, 32, 32)})
+    assert out["masked_fraction"].item() == pytest.approx(0.5)
+    out["loss"].backward()
+    assert algorithm.encoder.patch_embed.weight.grad is not None
+
+
+@pytest.mark.unit
+def test_counting_the_visible_patches_draws_nothing_from_the_global_random_state():
+    # The count is taken from one drawn mask. Drawn from the global generator, it would use up
+    # 64 numbers at granularity 1 and 8 at granularity 2, and what follows would differ.
+    def build(granularity: int) -> tuple[MAE, torch.Tensor]:
+        torch.manual_seed(0)
+        return _blocked(mask_granularity=granularity), torch.rand(4)
+
+    (single, after_single), (blocked, after_blocked) = build(1), build(2)
+    assert torch.equal(after_single, after_blocked)
+    for one, other in zip(single.parameters(), blocked.parameters(), strict=True):
+        assert torch.equal(one, other)
+
+
+@pytest.mark.unit
+def test_rejects_a_granularity_that_does_not_divide_the_grid():
+    with pytest.raises(ValueError, match="mask_granularity 3 does not divide"):
+        _blocked(mask_granularity=3)
+
+
+@pytest.mark.unit
+def test_rejects_a_granularity_below_one():
+    with pytest.raises(ValueError, match="mask_granularity must be at least 1"):
+        _algorithm(mask_granularity=0)

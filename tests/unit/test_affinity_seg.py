@@ -10,6 +10,7 @@ import torch
 from algorithms.affinity_seg import AffinitySegmentation
 from algorithms.registry import AlgorithmRegistry
 from layers.common.dense_heads import VoxelHead, default_skip_layers
+from models.base import BaseModel
 from models.dinov3_vit3d import DinoVisionTransformer3D
 from models.muvit import MuViT3D
 from models.vit import ViT3D
@@ -508,10 +509,40 @@ def test_unetr_with_descriptors_emits_them_after_the_affinities():
     assert torch.isfinite(metrics["loss"]) and "loss_lsd" in metrics
 
 
+class _NoLayers(ViT3D):
+    """An encoder that leaves `layer_patch_features` at the base class's refusal."""
+
+    layer_patch_features = BaseModel.layer_patch_features
+
+
 @pytest.mark.unit
 def test_unetr_refuses_an_encoder_without_intermediate_layers():
+    encoder = _NoLayers(
+        img_size=(CROP, CROP, CROP), patch_size=(PATCH, PATCH, PATCH), in_channels=1,
+        embed_dim=32, depth=4, num_heads=4,
+    )
     with pytest.raises(ValueError, match="layer_patch_features"):
-        AffinitySegmentation(_encoder(), input_axes="lcxyz", decoder="unetr")
+        AffinitySegmentation(encoder, input_axes="lcxyz", decoder="unetr")
+
+
+@pytest.mark.unit
+def test_unetr_decoder_reads_a_plain_vit():
+    torch.manual_seed(0)
+    encoder = ViT3D(
+        img_size=(CROP, CROP, CROP), patch_size=(PATCH, PATCH, PATCH), in_channels=1,
+        embed_dim=32, depth=4, num_heads=4,
+    )
+    algorithm = AffinitySegmentation(
+        encoder, input_axes="lcxyz", long_range=4, decoder="unetr",
+        decoder_zero_init_output=False,
+    )
+    assert algorithm.skip_layers == (0, 2, 3)
+    metrics = algorithm.training_step(_batch())
+    assert torch.isfinite(metrics["loss"])
+    metrics["loss"].backward()
+    assert algorithm.encoder.patch_embed.weight.grad.abs().sum() > 0, "the encoder is trained"
+    logits = algorithm.logits(torch.rand(2, 1, CROP, CROP, CROP))
+    assert logits.shape == (2, len(algorithm.offsets), CROP, CROP, CROP)
 
 
 @pytest.mark.unit

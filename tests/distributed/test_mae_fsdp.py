@@ -19,11 +19,13 @@ class _SingleScaleVolumes(data.Dataset):
     """Stands in for miao configured for one level per sample, axis order "lzyx"."""
 
     levels = 1
+    size = 16
 
     def __init__(self, n: int = 16) -> None:
         generator = torch.Generator().manual_seed(0)
         self._items = [
-            torch.randn(self.levels, 16, 16, 16, generator=generator) for _ in range(n)
+            torch.randn(self.levels, self.size, self.size, self.size, generator=generator)
+            for _ in range(n)
         ]
 
     def __len__(self) -> int:
@@ -35,6 +37,12 @@ class _SingleScaleVolumes(data.Dataset):
 
 class _ThreeScaleVolumes(_SingleScaleVolumes):
     levels = 3
+
+
+class _LargerVolumes(_SingleScaleVolumes):
+    """32^3 volumes: a 4^3 patch grid, the smallest that block masking cuts into 8 blocks."""
+
+    size = 32
 
 
 class _SyntheticVolumeDataset(BaseDataset):
@@ -51,14 +59,22 @@ class _ThreeScaleDataset(_SyntheticVolumeDataset):
         return _ThreeScaleVolumes()
 
 
-def _build(output_dir: str, world_size: int, max_steps: int, dataset: BaseDataset) -> Trainer:
+class _LargerVolumeDataset(_SyntheticVolumeDataset):
+    def build_dataset(self) -> data.Dataset:
+        return _LargerVolumes()
+
+
+def _build(
+    output_dir: str, world_size: int, max_steps: int, dataset: BaseDataset,
+    size: int = 16, mask_granularity: int = 1,
+) -> Trainer:
     encoder = ViT3D(
-        img_size=(16, 16, 16), patch_size=(8, 8, 8), in_channels=1,
+        img_size=(size, size, size), patch_size=(8, 8, 8), in_channels=1,
         embed_dim=32, depth=2, num_heads=4,
     )
     # input_axes deliberately omitted: MAE must take "lzyx" from the dataset.
     algorithm = MAE(
-        encoder, dataset, mask_ratio=0.5, norm_pix_loss=False,
+        encoder, dataset, mask_ratio=0.5, mask_granularity=mask_granularity, norm_pix_loss=False,
         decoder_embed_dim=16, decoder_depth=1, decoder_num_heads=2,
     )
     dims = ParallelDims(dp_shard=world_size)
@@ -95,6 +111,19 @@ def _mae_under_fsdp_reduces_loss(
     trainer.train()
     after = trainer.algorithm(batch)["loss"].item()
     return before, after
+
+
+def _block_masked_mae_under_fsdp_reduces_loss(
+    rank: int, world_size: int, output_dir: str
+) -> tuple[float, float, float]:
+    trainer = _build(
+        output_dir, world_size, 25, _LargerVolumeDataset(), size=32, mask_granularity=2
+    )
+    batch = next(iter(trainer.train_loader))
+    first = trainer.algorithm(batch)
+    trainer.train()
+    after = trainer.algorithm(batch)["loss"].item()
+    return first["loss"].item(), after, first["masked_fraction"].item()
 
 
 def _axes_come_from_the_dataset(rank: int, world_size: int, output_dir: str) -> str:
@@ -137,6 +166,18 @@ def test_mae_under_fsdp_reduces_loss(run_distributed):
         results = run_distributed(_mae_under_fsdp_reduces_loss, world_size=2, args=(tmp,))
     for before, after in results:
         assert after < before
+
+
+@pytest.mark.cpu_dist
+def test_block_masked_mae_under_fsdp_reduces_loss(run_distributed):
+    # Each rank draws its own blocks; half of the 8 are hidden on every rank.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        results = run_distributed(
+            _block_masked_mae_under_fsdp_reduces_loss, world_size=2, args=(tmp,)
+        )
+    for before, after, masked_fraction in results:
+        assert after < before
+        assert masked_fraction == pytest.approx(0.5)
 
 
 @pytest.mark.cpu_dist

@@ -11,6 +11,7 @@ from models.vit import SPATIAL_RANK, ViT3D
 
 from .base import BaseAlgorithm
 from .registry import AlgorithmRegistry
+from .simmim import random_mask
 
 
 @AlgorithmRegistry.register("mae")
@@ -26,6 +27,9 @@ class MAE(BaseAlgorithm):
 
     The decoder lives here, not on the model: it exists only to serve the pretraining objective
     and is discarded before any downstream use.
+
+    `mask_granularity` hides blocks of that many patches per axis instead of single patches, drawn
+    as SimMIM draws them (`simmim.random_mask`). 1, the default, is per-patch masking.
     """
 
     def __init__(
@@ -35,6 +39,7 @@ class MAE(BaseAlgorithm):
         input_axes: str | None = None,
         input_key: str = "img",
         mask_ratio: float = 0.75,
+        mask_granularity: int = 1,
         decoder_embed_dim: int = 192,
         decoder_depth: int = 2,
         decoder_num_heads: int = 6,
@@ -43,10 +48,28 @@ class MAE(BaseAlgorithm):
         super().__init__(model, dataset)
         if not 0.0 < mask_ratio < 1.0:
             raise ValueError(f"mask_ratio must be in (0, 1), got {mask_ratio}")
+        if mask_granularity < 1:
+            raise ValueError(f"mask_granularity must be at least 1 patch, got {mask_granularity}")
+        if any(extent % mask_granularity for extent in model.grid_size):
+            # A block cut by the grid's edge would leave samples with different numbers of visible
+            # patches, and the encoder runs them as one batch.
+            raise ValueError(
+                f"mask_granularity {mask_granularity} does not divide the patch grid "
+                f"{tuple(model.grid_size)} on every axis"
+            )
 
         self.input_axes = self._resolve_input_axes(input_axes, dataset)
         self.input_key = input_key
         self.mask_ratio = mask_ratio
+        self.mask_granularity = mask_granularity
+        # Visible patches per sample under block masking, counted on one drawn mask. Its own
+        # generator, so that building the algorithm leaves the global random state alone.
+        self._visible_patches = int(
+            (~random_mask(
+                tuple(model.grid_size), 1, mask_ratio, granularity=mask_granularity,
+                generator=torch.Generator().manual_seed(0),
+            )).sum()
+        )
         self.norm_pix_loss = norm_pix_loss
         self.encoder: ViT3D = model
 
@@ -113,6 +136,22 @@ class MAE(BaseAlgorithm):
         mask.scatter_(1, keep_idx, 0.0)
         return keep_idx, mask, restore
 
+    def _block_masking(
+        self, batch_size: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`_random_masking` over blocks of `mask_granularity` patches per axis. Same returns.
+
+        Every sample hides the same number of whole blocks, so every sample keeps
+        `_visible_patches` patches. They come first in the shuffled order, in grid order.
+        """
+        hidden = random_mask(
+            tuple(self.encoder.grid_size), batch_size, self.mask_ratio,
+            granularity=self.mask_granularity, device=device,
+        )
+        shuffle = torch.argsort(hidden.to(torch.uint8), dim=1, stable=True)
+        restore = torch.argsort(shuffle, dim=1)
+        return shuffle[:, : self._visible_patches], hidden.to(torch.float32), restore
+
     def _decode(
         self, visible: torch.Tensor, restore: torch.Tensor, coords: torch.Tensor
     ) -> torch.Tensor:
@@ -137,9 +176,12 @@ class MAE(BaseAlgorithm):
         volumes = self.encoder.prepare_input(batch[self.input_key], self.input_axes)
         tokens, coords = self.encoder.embed(volumes)
 
-        keep_idx, mask, restore = self._random_masking(
-            tokens.shape[0], tokens.shape[1], tokens.device
-        )
+        if self.mask_granularity > 1:
+            keep_idx, mask, restore = self._block_masking(tokens.shape[0], tokens.device)
+        else:
+            keep_idx, mask, restore = self._random_masking(
+                tokens.shape[0], tokens.shape[1], tokens.device
+            )
         visible = torch.gather(
             tokens, 1, keep_idx.unsqueeze(-1).expand(-1, -1, tokens.shape[-1])
         )
