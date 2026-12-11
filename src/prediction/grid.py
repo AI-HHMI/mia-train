@@ -263,6 +263,9 @@ class VolumeGrid:
     #: Cover the box exactly where no axis is resampled (`aligned_tiling`'s `cover`); off by
     #: default, the centred sub-box every table so far was scored on.
     cover_box: bool = False
+    #: The coarser scale levels a multi-scale model reads around each tile, one per resolution
+    #: after the first (`read_levels`); empty for a single-scale data config.
+    context_levels: tuple[dict[str, Any], ...] = ()
 
     def __init__(
         self,
@@ -333,6 +336,25 @@ class VolumeGrid:
         )
         self.steps_per_patch = int(steps_per_patch)
         self.cover_box = bool(cover_box)
+        scales = info.scales
+        self.context_levels = tuple(
+            {
+                "level": int(scales.chosen_levels[k]),
+                "read": [int(r) for r in scales.read_shapes[k]],
+                "factor": [float(f) for f in scales.relative_scale_factors[k]],
+                "offset": (
+                    [float(o) for o in offsets[k]]
+                    if offsets is not None else [0.0] * len(self.axes)
+                ),
+            }
+            for k in range(1, len(scales.resolutions))
+        )
+        if self.context_levels and volume.patch_normalize:
+            # miao standardises every level by the coarsest crop's statistics; not reproduced here.
+            raise SystemExit(
+                f"volume {volume_name!r} sets patch_normalize, which the multi-scale reader does "
+                "not reproduce"
+            )
 
         self._resolve_geometry(box, volume_name)
 
@@ -490,20 +512,79 @@ class VolumeGrid:
         if "c" in self.info.img_axes:
             window.insert(self.info.img_axes.index("c"), 0)
         block = np.asarray(handle[tuple(window)])
-        resampled = resample_image(block, tuple(self.patch))
-        # Both of miao's steps, in its order. `normalize: false` leaves the intensities raw -- no
-        # window and no division by the dtype's maximum -- and `patch_normalize` then standardises
-        # each sample, so each tile here; skipping either hands the model off-distribution input
-        # that is still scored without complaint. The same holds for `normalize_clip: false`, a
-        # window that clips nothing; a miao that predates the option clips every window.
-        if self.volume.normalize:
-            out = normalize(resampled, np.dtype(block.dtype),
-                            self.volume.normalize_min, self.volume.normalize_max,
-                            clip=getattr(self.volume, "normalize_clip", True))
-        else:
-            out = resampled.astype(np.float32, copy=False)
+        out = self._finish(block)
+        # miao standardizes each sample after normalizing it, so each tile here.
         if self.volume.patch_normalize:
             out = patch_normalize(out)
+        return out
+
+    def _finish(self, block: np.ndarray) -> np.ndarray:
+        """A raw read -> resampled to the patch and normalized, miao's two steps in its order.
+
+        `normalize: false` leaves the intensities raw -- no window and no division by the dtype's
+        maximum -- and `normalize_clip: false` makes the window a linear map that clips nothing.
+        Skipping either hands the model off-distribution input that is still scored without
+        complaint. A miao that predates `normalize_clip` clips every window.
+        """
+        resampled = resample_image(block, tuple(self.patch))
+        if not self.volume.normalize:
+            return resampled.astype(np.float32, copy=False)
+        return normalize(resampled, np.dtype(block.dtype),
+                         self.volume.normalize_min, self.volume.normalize_max,
+                         clip=getattr(self.volume, "normalize_clip", True))
+
+    def context_handles(self) -> list[Any]:
+        """A handle per coarser level of `context`, in its order."""
+        return [self._open(self.volume.image_key, level["level"]) for level in self.context_levels]
+
+    def read_levels(
+        self, handle: Any, contexts: list[Any], origin: tuple[int, ...]
+    ) -> np.ndarray:
+        """(L, *patch): the tile at `origin` and each coarser level around it, as miao reads them.
+
+        miao reads every level around one sample centre, a coarser level at
+        `floor((centre + offset) / factor) - read // 2` of its own voxels. The tile's centre is
+        `origin + read // 2` at the image level, which is the centre miao would have drawn for it,
+        and each coarser level is read from there by miao's own arithmetic, so a tile whose context
+        lies inside the volume is handed what training sees. Where a coarser read leaves the array
+        -- a tile near the volume's face, a position training never samples, since miao keeps every
+        level inside -- the part outside is raw 0 before normalising: what the Weigert lab's loaders
+        pad with at every stage.
+        """
+        levels = [self.read_image(handle, origin)]
+        centre = [
+            (o + r // 2) * factor - offset
+            for o, r, factor, offset in zip(
+                origin, self.read, self.level_factor, self.level_offset, strict=True
+            )
+        ]
+        for level, context in zip(self.context_levels, contexts, strict=True):
+            start = [
+                int(np.floor((c + offset) / factor)) - r // 2
+                for c, offset, factor, r in zip(
+                    centre, level["offset"], level["factor"], level["read"], strict=True
+                )
+            ]
+            levels.append(self._finish(self._read_raw(context, tuple(start), level["read"])))
+        return np.stack(levels)
+
+    def _read_raw(self, handle: Any, origin: tuple[int, ...], shape: list[int]) -> np.ndarray:
+        """`shape` voxels from `origin` of the array, in its dtype; raw 0 where that leaves it."""
+        spatial = [i for i, axis in enumerate(self.info.img_axes) if axis != "c"]
+        extent = [int(handle.shape[i]) for i in spatial]
+        low = [min(max(o, 0), n) for o, n in zip(origin, extent, strict=True)]
+        high = [
+            max(min(o + s, n), lo) for o, s, n, lo in zip(origin, shape, extent, low, strict=True)
+        ]
+        window: list[Any] = [slice(lo, hi) for lo, hi in zip(low, high, strict=True)]
+        if "c" in self.info.img_axes:
+            window.insert(self.info.img_axes.index("c"), 0)
+        block = np.asarray(handle[tuple(window)])
+        if tuple(block.shape) == tuple(shape):
+            return block
+        out = np.zeros(shape, dtype=block.dtype)
+        inside = tuple(slice(lo - o, hi - o) for lo, hi, o in zip(low, high, origin, strict=True))
+        out[inside] = block
         return out
 
     def read_ground_truth(self) -> np.ndarray:

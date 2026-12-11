@@ -270,13 +270,16 @@ def test_schedule_multiplies_each_group_own_base_lr():
 _TINY_MODELS = {
     "vit3d": dict(img_size=(16, 16, 16), patch_size=(8, 8, 8), in_channels=1, embed_dim=32,
                   depth=2, num_heads=2),
-    "muvit3d": dict(levels=(1, 4), img_size=(8, 8, 8), patch_size=(4, 4, 4), in_channels=1,
-                    embed_dim=16, depth=2, num_heads=2),
+    "muvit": dict(levels=(1, 4), img_size=(8, 8, 8), patch_size=(4, 4, 4), in_channels=1,
+                  embed_dim=16, depth=2, num_heads=2),
     "dinov3_vit": dict(img_size=16, patch_size=8, in_chans=1, embed_dim=32, depth=2,
                        num_heads=2, pos_embed_rope_dtype="fp32"),
     "dinov3_vit3d": dict(img_size=16, patch_size=8, in_chans=1, embed_dim=32, depth=2,
                          num_heads=2, pos_embed_rope_dtype="fp32"),
     "convnet3d": dict(img_size=16, widths=(8, 16), depths=(1, 1)),
+    "muvit2": dict(voxel_sizes=[[1, 1, 1], [4, 4, 4]], rotary_lambda_min=2.0,
+                   rotary_lambda_max=512.0, patch_size=8, in_chans=1, embed_dim=64, depth=2,
+                   num_heads=2),
 }
 
 

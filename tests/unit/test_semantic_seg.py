@@ -544,3 +544,67 @@ def test_a_batch_split_across_ranks_trains_what_it_trains_whole(decoder):
             assert b.grad is None, name
             continue
         torch.testing.assert_close(b.grad, a.grad, rtol=1e-4, atol=1e-7, msg=name)
+
+
+# ---------------------------------------------------------------- multi-scale encoders
+
+
+def _multi_scale(decoder: str = "unetr", **overrides: Any) -> SemanticSegmentation:
+    """A two-level muvit2 encoder (1 and 4 voxel units, z-y-x as its checkpoints were trained)."""
+    from models.muvit2 import MuViT2Encoder3D
+
+    torch.manual_seed(0)
+    encoder = MuViT2Encoder3D(
+        voxel_sizes=[[1.0] * 3, [4.0] * 3], rotary_lambda_min=2.0, rotary_lambda_max=512.0,
+        patch_size=PATCH, in_chans=1, embed_dim=64, depth=3, num_heads=2,
+    )
+    kwargs: dict[str, Any] = dict(
+        input_axes="lczyx", num_classes=CLASSES, decoder=decoder, ignore_index=IGNORE,
+        decoder_widths=(3, 4, 6), decoder_zero_init_output=False,
+    )
+    kwargs.update(overrides)
+    return SemanticSegmentation(encoder, **kwargs)
+
+
+def _multi_scale_batch() -> dict[str, torch.Tensor]:
+    """Two levels of image and of labels, as miao returns them; the coarse labels are noise."""
+    batch = _batch()
+    torch.manual_seed(3)
+    coarse = torch.randint(0, CLASSES, batch["label"].shape)
+    return {
+        "img": torch.cat([batch["img"], torch.rand_like(batch["img"])], dim=1),
+        "label": torch.cat([batch["label"], coarse], dim=1),
+    }
+
+
+@pytest.mark.unit
+def test_a_multi_scale_batch_is_supervised_at_its_finest_level():
+    batch = _multi_scale_batch()
+    reference = _multi_scale().training_step(batch)
+    relabelled = dict(batch, label=torch.cat([batch["label"][:, :1], torch.zeros_like(
+        batch["label"][:, 1:])], dim=1))
+    other = _multi_scale().training_step(relabelled)
+    for name, value in reference.items():
+        assert _value(other[name]) == _value(value), f"{name} moved with the coarse labels"
+    assert torch.isfinite(reference["loss"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("decoder", ["unetr", "subpixel"])
+def test_multi_scale_chunked_metrics_match_the_undivided_decode(decoder):
+    batch = _multi_scale_batch()
+    whole = _multi_scale(decoder).training_step(batch)
+    split = _multi_scale(decoder, decode_chunks=3).training_step(batch)
+    for name, expected in whole.items():
+        assert _value(split[name]) == pytest.approx(_value(expected), rel=1e-5, abs=1e-6), name
+
+
+@pytest.mark.unit
+def test_multi_scale_logits_come_back_at_the_finest_levels_resolution():
+    torch.manual_seed(2)
+    volumes = torch.rand(2, 2, 1, CROP, CROP, CROP)
+    whole, split = _multi_scale().eval(), _multi_scale(decode_chunks=4).eval()
+    with torch.no_grad():
+        expected = whole.logits(volumes)
+        assert expected.shape == (2, CLASSES, CROP, CROP, CROP)
+        torch.testing.assert_close(split.logits(volumes), expected, rtol=1e-5, atol=1e-6)

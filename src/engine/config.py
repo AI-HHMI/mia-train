@@ -329,6 +329,11 @@ class TrainerConfig:
     # been training for `freeze_backbone_steps` already, and briefly slowing it too is a smaller
     # distortion than running two learning-rate schedules at once.
     unfreeze_warmup_steps: int = 1000
+    # Hold the whole model -- the encoder, stem included -- fixed for the entire run, so only the
+    # algorithm's own head trains: a probe of the features (a linear probe with
+    # `decoder = "linear"`). Unlike `freeze_backbone_steps` it never releases, and it freezes
+    # before the optimizer is built, which leaves the encoder out of the optimizer altogether.
+    freeze_encoder: bool = False
 
     precision: str = "fp32"
     # Run the training step under `torch.compile`. Off by default: it costs 30-60 s of compilation
@@ -457,6 +462,12 @@ class TrainerConfig:
         if self.unfreeze_warmup_steps < 0:
             raise ValueError(
                 f"unfreeze_warmup_steps must be >= 0, got {self.unfreeze_warmup_steps}"
+            )
+        if self.freeze_encoder and self.freeze_backbone_steps:
+            raise ValueError(
+                "freeze_encoder holds the encoder fixed for the whole run, so it cannot be "
+                f"combined with freeze_backbone_steps ({self.freeze_backbone_steps}), a warm-up "
+                "that releases it"
             )
         if not 0.0 < self.layerwise_lr_decay <= 1.0:
             raise ValueError(

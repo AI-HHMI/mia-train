@@ -183,7 +183,7 @@ def test_every_registered_model_is_covered_by_the_counted_kernel_sweep() -> None
             img_size=(16, 16, 16), patch_size=(8, 8, 8), in_channels=1,
             embed_dim=32, depth=1, num_heads=2,
         ),
-        "muvit3d": dict(
+        "muvit": dict(
             levels=(1, 4), img_size=(16, 16, 16), patch_size=(8, 8, 8),
             embed_dim=32, depth=1, num_heads=2,
         ),
@@ -196,9 +196,14 @@ def test_every_registered_model_is_covered_by_the_counted_kernel_sweep() -> None
             pos_embed_rope_dtype="fp32",
         ),
         "convnet3d": dict(img_size=16, widths=(8, 16), depths=(1, 1)),
+        "muvit2": dict(
+            voxel_sizes=[[1, 1, 1], [4, 4, 4]], rotary_lambda_min=2.0, rotary_lambda_max=512.0,
+            patch_size=8, embed_dim=64, depth=1, num_heads=2,
+        ),
     }
-    # Nothing to switch off in these, which is asserted below rather than assumed.
-    attention_free = {"convnet3d"}
+    # Nothing to switch off in these, which is asserted below rather than assumed: no attention at
+    # all, or attention that calls scaled_dot_product_attention directly, with no backend choice.
+    attention_free = {"convnet3d", "muvit2"}
     assert set(ModelRegistry.available()) == set(tiny), (
         "the registry changed; add the new model here and confirm _counted_kernels reaches it"
     )

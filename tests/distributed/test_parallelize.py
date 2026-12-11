@@ -224,3 +224,50 @@ def test_a_sharded_vit_gives_the_layer_features_an_unsharded_one_gives(run_distr
     # final norm itself, so it must hold the weights until it is done.
     results = run_distributed(_vit_layer_features_worker, world_size=2)
     assert all(same and trained for same, trained in results)
+
+
+def _muvit2_semantic_seg_worker(rank: int, world_size: int) -> tuple[bool, bool]:
+    """A two-level muvit2 encoder sharded inside `semantic_seg`, read by its UNETR head."""
+    import copy
+
+    from algorithms.semantic_seg import SemanticSegmentation
+    from models.muvit2 import MuViT2Encoder3D
+
+    torch.manual_seed(0)
+    model = MuViT2Encoder3D(
+        voxel_sizes=[[1.0] * 3, [4.0] * 3], rotary_lambda_min=2.0, rotary_lambda_max=512.0,
+        patch_size=8, in_chans=1, embed_dim=64, depth=4, num_heads=2,
+    )
+    algorithm = SemanticSegmentation(
+        model, input_axes="lczyx", num_classes=3, decoder="unetr", decoder_widths=(3, 4, 6),
+        decoder_zero_init_output=False,
+    )
+    batch = {
+        "img": torch.rand(2, 2, 1, 48, 48, 48),
+        "label": torch.randint(0, 3, (2, 2, 48, 48, 48)),
+    }
+    expected = float(copy.deepcopy(algorithm).training_step(batch)["loss"])
+
+    dims = ParallelDims(dp_shard=world_size)
+    parallelize_algorithm(algorithm, dims.build_mesh("cpu"), dims)
+    assert isinstance(model.patch_embed[0].weight, DTensor)  # sharded before anything is called
+    loss = algorithm(batch)["loss"]
+    same = abs(float(loss) - expected) < 1e-5
+    loss.backward()
+    parameters = dict(model.named_parameters())
+    trained = all(
+        parameters[name].grad is not None
+        for name in (
+            "patch_embed.0.weight", "level_embed.mlp.0.weight", "blocks.0.attn.to_q.weight",
+            "blocks.0.attn.rope.inv_freqs.0",
+        )
+    )
+    return same, trained
+
+
+@pytest.mark.cpu_dist
+def test_a_sharded_muvit2_gives_semantic_seg_the_loss_an_unsharded_one_gives(run_distributed):
+    # `encode` is muvit2's one entry point: the heads' `layer_patch_features` only slices its
+    # result. Every block holds the same rotary module, whose frequencies must train once.
+    results = run_distributed(_muvit2_semantic_seg_worker, world_size=2)
+    assert all(same and trained for same, trained in results)

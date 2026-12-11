@@ -1,0 +1,160 @@
+"""`models.muvit2`: a port that must load the Weigert lab's checkpoints and compute their encoder.
+
+Agreement with their code itself is measured outside this suite, against their private repository
+(muvit2_collab/probes/muvit2_port_equivalence). What is pinned here is what that agreement rests on:
+their names inside a block under this repo's names for the stack and stem, the one shared rotary
+module, the rotary arithmetic, concentric level geometry, the axis order the weights were trained
+in, and joint attention across levels.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from layers.muvit2.rope import AxialRoPE, init_inv_freqs, split_rope_dims
+from models.muvit2 import MuViT2Encoder3D
+from utils.pretrained import load_pretrained
+
+pytestmark = pytest.mark.unit
+
+TWO_LEVELS = [[1.0, 1.0, 1.0], [4.0, 4.0, 4.0]]
+
+
+def _model(levels=TWO_LEVELS, depth: int = 3, seed: int = 0) -> MuViT2Encoder3D:
+    torch.manual_seed(seed)
+    return MuViT2Encoder3D(
+        voxel_sizes=levels, rotary_lambda_min=2.0, rotary_lambda_max=512.0, patch_size=8,
+        in_chans=1, embed_dim=64, depth=depth, num_heads=2, ff_mult=4,
+    )
+
+
+def _volumes(levels: int = 2, size: int = 16, seed: int = 1) -> torch.Tensor:
+    return torch.rand(2, levels, 1, size, size, size, generator=torch.Generator().manual_seed(seed))
+
+
+def test_parameter_names_and_one_shared_rotary_module():
+    model = _model(depth=2)
+    per_layer = [
+        "attn.to_q.weight", "attn.to_k.weight", "attn.to_v.weight", "attn.to_out.weight",
+        "attn.rope.inv_freqs.0", "attn.rope.inv_freqs.1", "attn.rope.inv_freqs.2",
+        "norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias",
+        "ff.ff.0.0.weight", "ff.ff.0.0.bias", "ff.ff.2.weight", "ff.ff.2.bias",
+    ]
+    expected = {
+        "patch_embed.0.weight", "patch_embed.0.bias", "patch_embed.1.weight", "patch_embed.1.bias",
+        "level_embed.mlp.0.weight", "level_embed.mlp.0.bias",
+        "level_embed.mlp.2.weight", "level_embed.mlp.2.bias",
+        *(f"blocks.{i}.{name}" for i in range(2) for name in per_layer),
+    }
+    # A state dict lists the shared frequencies under every layer, as theirs does ...
+    assert set(model.state_dict()) == expected
+    # ... while there is one set of parameters, reachable from every layer.
+    rope = [name for name, _ in model.named_parameters() if ".rope." in name]
+    assert rope == [f"blocks.0.attn.rope.inv_freqs.{a}" for a in range(3)]
+    assert model.blocks[1].attn.rope is model.blocks[0].attn.rope
+
+
+def test_the_rotary_split_and_initial_band_are_theirs():
+    assert split_rope_dims(3, 64) == [24, 20, 20]       # their 64-wide heads: 12/10/10 frequencies
+    freqs = init_inv_freqs(24, 51.84, 8192.0)
+    assert freqs.shape == (12,) and freqs.dtype == torch.float32
+    assert freqs[0].item() == pytest.approx(2 * math.pi / 51.84)
+    assert freqs[-1].item() == pytest.approx(2 * math.pi / 8192.0)
+    with pytest.raises(ValueError, match="rotary features"):
+        split_rope_dims(3, 16)
+
+
+def test_rotary_attention_sees_only_position_differences():
+    rope = AxialRoPE(3, 32, 2.0, 512.0).double()
+    coords = torch.rand(10, 3, dtype=torch.float64) * 100
+    q = torch.randn(1, 1, 10, 32, dtype=torch.float64)
+    k = torch.randn(1, 1, 10, 32, dtype=torch.float64)
+
+    def scores(c: torch.Tensor) -> torch.Tensor:
+        cos, sin = rope.prepare(c)
+        return rope.rotate(q, cos, sin) @ rope.rotate(k, cos, sin).transpose(-1, -2)
+
+    shifted = coords + torch.tensor([1e4, -3e3, 7.5], dtype=torch.float64)
+    torch.testing.assert_close(scores(shifted), scores(coords), rtol=1e-9, atol=1e-9)
+    assert not torch.allclose(scores(coords * 2), scores(coords))
+
+
+def test_levels_are_concentric_and_span_their_voxel_size_times_the_crop():
+    coords = _model().patch_coords((16, 16, 16)).reshape(2, 8, 3)
+    assert coords.dtype == torch.float64
+    torch.testing.assert_close(coords.mean(dim=1), torch.zeros(2, 3, dtype=torch.float64))
+    # Patch centres at (i + 0.5) / 2 of a 16-voxel box: +-4 voxels of the level's own size.
+    assert coords[0].abs().max().item() == 4.0 and coords[1].abs().max().item() == 16.0
+
+
+def test_prepare_input_consumes_the_levels_in_the_trained_axis_order():
+    model = _model()
+    prepared = model.prepare_input(torch.rand(3, 2, 1, 16, 16, 16), "lczyx")
+    assert prepared.shape == (3, 2, 1, 16, 16, 16)
+    with pytest.raises(ValueError, match="trained on 'zyx' crops"):
+        model.prepare_input(torch.rand(3, 2, 1, 16, 16, 16), "lcxyz")
+    with pytest.raises(ValueError, match="configured for 2 scale levels"):
+        model.prepare_input(torch.rand(3, 3, 1, 16, 16, 16), "lczyx")
+
+
+def test_the_finest_tokens_carry_the_coarse_levels_context():
+    model = _model().eval()
+    volumes = _volumes()
+    altered = volumes.clone()
+    altered[:, 1] = torch.rand_like(altered[:, 1])
+    with torch.no_grad():
+        tokens, grid = model.patch_features(volumes)
+        again, _ = model.patch_features(volumes)
+        other, _ = model.patch_features(altered)
+    assert grid == (2, 2, 2) and tokens.shape == (2, 8, 64)
+    assert torch.equal(tokens, again)
+    assert (tokens - other).abs().max() > 1e-3, "the fine level never attended to the coarse one"
+
+
+def test_skip_layers_are_the_residual_stream_and_end_at_patch_features():
+    model = _model().eval()
+    volumes = _volumes()
+    with torch.no_grad():
+        skips, grid = model.layer_patch_features(volumes, (0, 2))
+        final, _ = model.patch_features(volumes)
+    assert len(skips) == 2 and all(s.shape == (2, 8, 64) for s in skips)
+    assert torch.equal(skips[-1], final)
+
+
+def test_one_copy_of_the_shared_frequencies_is_what_init_loads(tmp_path):
+    """The converted checkpoint's layout: the shared rotary frequencies once, under block 0.
+
+    `load_pretrained` matches against deduplicated parameters, so a copy under every block -- what
+    `state_dict()` lists, and their checkpoint holds -- leaves the others without a home; the
+    conversion drops them after checking they are identical."""
+    source = _model(seed=0)
+    state = {k: v for k, v in source.state_dict().items()
+             if ".attn.rope." not in k or k.startswith("blocks.0.")}
+    torch.save(state, tmp_path / "encoder.pth")
+    target = _model(seed=1)
+    assert not load_pretrained(target, tmp_path / "encoder.pth", strict=True).unused
+    for (name, a), (_, b) in zip(source.named_parameters(), target.named_parameters(), strict=True):
+        assert torch.equal(a, b), name
+    torch.save(source.state_dict(), tmp_path / "every_copy.pth")
+    with pytest.raises(ValueError, match="have no home"):
+        load_pretrained(_model(seed=2), tmp_path / "every_copy.pth", strict=True)
+
+
+def test_voxel_sizes_must_coarsen_level_by_level():
+    with pytest.raises(ValueError, match="strictly coarser"):
+        _model(levels=[[4.0] * 3, [1.0] * 3])
+    with pytest.raises(ValueError, match="strictly coarser"):
+        _model(levels=[[1.0] * 3, [1.0] * 3])
+    _model(levels=[[1.0] * 3])
+
+
+def test_flops_follow_the_joint_sequence():
+    model = _model()
+    n, d = 2 * 8, 64
+    per_block = 2 * (4 * n * d * d) + 2 * (2 * n * n * d) + 2 * (2 * n * d * 4 * d)
+    assert model.flops((2, 1, 16, 16, 16)) == 2 * n * 512 * d + 3 * per_block
+    with pytest.raises(ValueError, match="levels, channels"):
+        model.flops((1, 1, 16, 16, 16))

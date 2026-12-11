@@ -794,6 +794,7 @@ class _FakeGrid:
     """Enough of `VolumeGrid` for `predict_volume`: a patch, two overlapping tiles, a fixed read."""
 
     patch = [8, 8, 8]
+    context_levels: tuple[dict[str, Any], ...] = ()     # single-scale: no coarser levels
     output_shape = (12, 8, 8)
     effective_voxel = [1.0, 1.0, 1.0]
     axes = "zyx"
@@ -816,9 +817,19 @@ class _FakeGrid:
         return self._reads[tuple(origin)]
 
 
+class _SingleScale:
+    """An encoder's `prepare_input` as every single-scale 3D encoder has it."""
+
+    def prepare_input(self, batch, axes):
+        from models.base import single_scale_volumes
+
+        return single_scale_volumes(self, batch, axes)
+
+
 class _DenseAlgorithm:
     """A dense-output strategy in miniature: three channels of a deterministic function."""
 
+    encoder: Any = _SingleScale()
     prediction_kind = "affinity"
     prediction_channels = 3
     squash_convention = "sigmoid(0.2 * logit)"
@@ -1020,6 +1031,7 @@ class _StoreZYX:
     """One tile over a 6 x 8 x 10 store laid out z, y, x -- not the order the model trained in."""
 
     patch = [6, 8, 10]
+    context_levels = ()
     output_shape = (6, 8, 10)
     effective_voxel = [1.0, 1.0, 1.0]
     axes = "zyx"
@@ -1042,6 +1054,7 @@ class _StoreZYX:
 class _Directional:
     """Trained on x, y, z: each channel the input minus its neighbour along one of ITS axes."""
 
+    encoder = _SingleScale()
     prediction_kind = "affinity"
     prediction_channels = 6
     squash_convention = "identity"
@@ -1316,3 +1329,160 @@ def test_every_volume_in_the_config_is_predicted_unless_one_is_named():
     assert volumes_to_predict(config, "b") == ["b"]
     with pytest.raises(SystemExit, match="no volume named 'c'"):
         volumes_to_predict(config, "c")
+
+
+# ----------------------------------------------------------------- multi-scale tiles
+
+
+def _write_coarse_pair(root: Path, translation: float, dtype: str = "float32") -> np.ndarray:
+    """`raw` with s0 at 1 nm (64^3), s1 at 2 nm and an independent s2 at 4 nm (16^3) placed at
+    `translation`, level paths consecutive as `VolumeGrid._open` reads them.
+
+    Random values, so a read from the wrong place cannot agree by accident; returns s2."""
+    import json
+
+    import zarr
+    from zarr.storage import LocalStore
+
+    rng = np.random.default_rng(5)
+    raw = zarr.open_group(LocalStore(str(root)), mode="a", zarr_format=2).create_group("raw")
+    levels = {"s0": rng.random((64, 64, 64)), "s1": rng.random((32, 32, 32)),
+              "s2": rng.random((16, 16, 16))}
+    if dtype == "uint8":
+        levels = {k: (v * 200 + 30).astype("uint8") for k, v in levels.items()}
+    for name, data in levels.items():
+        array = raw.create_array(name, shape=data.shape, chunks=data.shape, dtype=dtype)
+        array[:] = data.astype(dtype)
+    coarse = [{"type": "scale", "scale": [4.0] * 3}]
+    if translation:
+        coarse.append({"type": "translation", "translation": [translation] * 3})
+    (root / "raw" / ".zattrs").write_text(json.dumps({"multiscales": [{
+        "version": "0.4",
+        "axes": [{"name": a, "type": "space", "unit": "nanometer"} for a in "zyx"],
+        "datasets": [
+            {"path": "s0", "coordinateTransformations": [{"type": "scale", "scale": [1.0] * 3}]},
+            {"path": "s1", "coordinateTransformations": [{"type": "scale", "scale": [2.0] * 3}]},
+            {"path": "s2", "coordinateTransformations": coarse},
+        ],
+    }]}))
+    return levels["s2"]
+
+
+@pytest.mark.parametrize("translation", [0.0, 1.5], ids=["unshifted", "shifted"])
+def test_the_coarser_levels_around_a_tile_are_what_miao_reads_around_it(tmp_path, translation):
+    """Every level of a multi-scale tile is miao's own read for that sample, to the bit."""
+    from miao.config import MiaoConfig
+    from miao.dataset import VolumeDataset
+
+    from prediction.grid import VolumeGrid
+
+    _write_coarse_pair(tmp_path, translation)
+    volume = {"name": "pair", "path": str(tmp_path), "image_key": "raw", "format": "zarr2",
+              "bounding_box": [[0, 64], [0, 64], [0, 64]]}
+    config = MiaoConfig(volumes=[volume], resolutions=[[1.0] * 3, [4.0] * 3],
+                        output_axes="lczyx", patch_size=[8, 8, 8])
+    grid = VolumeGrid(config, "pair", [8, 8, 8])
+    assert len(grid.context_levels) == 1 and grid.context_levels[0]["level"] == 2
+    handle, contexts = grid.image_handle(), grid.context_handles()
+
+    sampler = VolumeDataset(config.model_copy(update={"sampling": "sequential", "overlap": 0}))
+    for index in (0, 3, len(sampler) // 2, len(sampler) - 1):
+        sample = sampler[index]
+        origin = tuple(int(round(v)) for v in sample["bbox"].numpy()[0, 0])
+        mine = grid.read_levels(handle, contexts, origin)
+        theirs = sample["img"].numpy()[:, 0]
+        assert mine.shape == theirs.shape == (2, 8, 8, 8)
+        assert np.abs(mine - theirs).max() == 0.0, (index, origin)
+
+
+def test_a_coarser_read_past_the_volume_is_raw_zero_before_normalising(tmp_path):
+    """A corner tile's 4 nm context reaches 3 coarse voxels past the array on every axis: those
+    are the raw value 0, normalised like any other, and the rest is the store's."""
+    from miao.config import MiaoConfig, VolumeConfig
+
+    from prediction.grid import VolumeGrid
+
+    s2 = _write_coarse_pair(tmp_path, 0.0, dtype="uint8")
+    volume: dict[str, Any] = {"name": "pair", "path": str(tmp_path), "image_key": "raw",
+                              "format": "zarr2", "bounding_box": [[0, 64], [0, 64], [0, 64]],
+                              "normalize_min": 40.0, "normalize_max": 200.0}
+    clip = "normalize_clip" in VolumeConfig.model_fields
+    if clip:
+        volume["normalize_clip"] = False
+    config = MiaoConfig(volumes=[volume], resolutions=[[1.0] * 3, [4.0] * 3],
+                        output_axes="lczyx", patch_size=[8, 8, 8])
+    grid = VolumeGrid(config, "pair", [8, 8, 8], cover_box=True)
+    coarse = grid.read_levels(grid.image_handle(), grid.context_handles(), (0, 0, 0))[1]
+    pad = normalize(np.zeros(1, np.uint8), np.dtype(np.uint8), 40.0, 200.0, clip=not clip)[0]
+    assert pad == (pytest.approx(-0.25) if clip else 0.0)
+    for axis in range(3):
+        assert np.all(coarse[(slice(None),) * axis + (slice(0, 3),)] == pad), axis
+    inside = normalize(s2[:5, :5, :5], np.dtype(np.uint8), 40.0, 200.0, clip=not clip)
+    assert np.array_equal(coarse[3:, 3:, 3:], inside)
+
+
+class _TwoLevelGrid(_FakeGrid):
+    """`_FakeGrid` with one coarser level: each tile comes with its context, as `read_levels`."""
+
+    context_levels = ({"level": 1, "read": [8, 8, 8], "factor": [4.0] * 3, "offset": [0.0] * 3},)
+
+    def context_handles(self):
+        return [None]
+
+    def read_levels(self, handle, contexts, origin):
+        tile = self._reads[tuple(origin)]
+        return np.stack([tile, 1 - tile])
+
+
+class _TwoLevels:
+    """A two-level multi-scale encoder's `prepare_input`."""
+
+    def prepare_input(self, batch, axes):
+        from models.base import multi_scale_volumes
+
+        return multi_scale_volumes(self, batch, axes, 2)
+
+
+class _MultiScale(_DenseAlgorithm):
+    """Insists on the (B, L, C, *patch) layout a multi-scale encoder consumes."""
+
+    encoder = _TwoLevels()
+
+    def logits(self, volumes):
+        assert volumes.shape == (1, 2, 1, 8, 8, 8), volumes.shape
+        return super().logits(volumes[:, 0] + 0 * volumes[:, 1])
+
+
+def test_a_multi_scale_model_is_handed_every_level_around_each_tile():
+    from prediction.dense import predict_volume
+
+    device = torch.device("cpu")
+    multi = predict_volume(_MultiScale(), _TwoLevelGrid(), device)
+    single = predict_volume(_DenseAlgorithm(), _FakeGrid(), device)
+    assert np.array_equal(multi, single)
+
+
+class _OneLevel:
+    """A multi-scale encoder built for a single level: it still consumes the level axis."""
+
+    def prepare_input(self, batch, axes):
+        from models.base import multi_scale_volumes
+
+        return multi_scale_volumes(self, batch, axes, 1)
+
+
+class _OneLevelScale(_DenseAlgorithm):
+    encoder = _OneLevel()
+
+    def logits(self, volumes):
+        assert volumes.shape == (1, 1, 1, 8, 8, 8), volumes.shape
+        return super().logits(volumes[:, 0])
+
+
+def test_a_multi_scale_encoder_at_one_level_still_gets_its_level_axis():
+    """The layout is the encoder's to decide (`prepare_input`), not the data config's levels."""
+    from prediction.dense import predict_volume
+
+    device = torch.device("cpu")
+    one = predict_volume(_OneLevelScale(), _FakeGrid(), device)
+    assert np.array_equal(one, predict_volume(_DenseAlgorithm(), _FakeGrid(), device))

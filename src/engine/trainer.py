@@ -125,6 +125,9 @@ class Trainer:
             shard_algorithm(algorithm, mesh, self.dims)
         self.algorithm = algorithm.to(self.device)
 
+        if config.freeze_encoder:
+            # Before the optimizer, unlike the warm-up's freeze, so the encoder stays out of it.
+            self._freeze_encoder()
         self.optimizer = build_optimizer(self.algorithm, config)
         self.scheduler = build_lr_scheduler(self.optimizer, config)
         self.checkpoints = CheckpointManager(
@@ -284,6 +287,23 @@ class Trainer:
             verb = "froze" if frozen else "unfroze"
             print(f"[freeze] {verb} {len(parameters)} backbone tensors ({count/1e6:.1f}M params)",
                   flush=True)
+
+    def _freeze_encoder(self) -> None:
+        """Hold `algorithm.model` fixed for the run, stem included (`[trainer].freeze_encoder`).
+
+        Called before `build_optimizer`, which then leaves every frozen tensor out of the param
+        groups: the optimizer holds the head alone, from the first step and after every resume, so
+        a checkpoint's optimizer state always has the same shape. With no gradient wanted anywhere
+        in the encoder, autograd records none of its forward pass, and backward stops at the head.
+        """
+        parameters = list(self.algorithm.model.parameters())
+        for parameter in parameters:
+            parameter.requires_grad_(False)
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            count = sum(p.numel() for p in parameters)
+            head = sum(p.numel() for p in self.algorithm.parameters() if p.requires_grad)
+            print(f"[freeze] encoder frozen for the run: {len(parameters)} tensors "
+                  f"({count/1e6:.1f}M params); {head} head params train", flush=True)
 
     def _peak_flops(self) -> tuple[float | None, str]:
         """One GPU's peak throughput at this run's precision, and why it is unknown if it is."""

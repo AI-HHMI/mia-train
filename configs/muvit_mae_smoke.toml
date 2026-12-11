@@ -12,7 +12,7 @@
 experiment_name = "muvit_mae_smoke"
 
 [model]
-name = "muvit3d"
+name = "muvit"
 # Downsampling factors relative to the finest level, which must match the ratios between the
 # `resolutions` below: 33/33 = 1, 132/33 = 4, 528/33 = 16. They are stated separately because the
 # model sets the physical extent each level covers from them, and miao reports resolutions in

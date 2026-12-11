@@ -20,4 +20,5 @@ import models.convnet3d  # noqa: F401  (imported for its registration side effec
 import models.dinov3_vit  # noqa: F401  (imported for its registration side effect)
 import models.dinov3_vit3d  # noqa: F401  (imported for its registration side effect)
 import models.muvit  # noqa: F401  (imported for its registration side effect)
+import models.muvit2  # noqa: F401  (imported for its registration side effect)
 import models.vit  # noqa: F401  (imported for its registration side effect)

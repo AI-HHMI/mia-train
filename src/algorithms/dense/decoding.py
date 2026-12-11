@@ -204,12 +204,24 @@ class DenseDecoding:
         """
         if self.decoder_kind == "unet":
             assert volumes is not None, "the U-Net head reads the raw image as well as the maps"
-            return self.decoder_out(tokens, volumes, span=span)
+            return self.decoder_out(tokens, self._image(volumes, grid), span=span)
         if self.skip_layers is not None:
             assert volumes is not None, "the UNETR head reads the raw image as well as the tokens"
-            return self.decoder_out([self._fold(t, grid) for t in tokens], volumes, span=span)
+            return self.decoder_out(
+                [self._fold(t, grid) for t in tokens], self._image(volumes, grid), span=span
+            )
         assert isinstance(tokens, torch.Tensor)
         return self.decoder_out(self.decoder(self._fold(tokens, grid)), tuple(size), span=span)
+
+    @staticmethod
+    def _image(volumes: torch.Tensor, grid: tuple[int, ...]) -> torch.Tensor:
+        """The raw image a head's full-resolution skip reads, (B, C, *spatial).
+
+        A multi-scale encoder's input is (B, L, C, *spatial), and its finest level -- index 0,
+        miao's fine-to-coarse order -- is the one its tokens' grid tiles (`MuViT3D.patch_features`);
+        a single-scale input already is that image.
+        """
+        return volumes[:, 0] if volumes.dim() == len(grid) + 3 else volumes
 
     @staticmethod
     def _fold(tokens: torch.Tensor, grid: tuple[int, ...]) -> torch.Tensor:

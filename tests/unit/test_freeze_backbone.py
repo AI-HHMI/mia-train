@@ -1,4 +1,5 @@
-"""Pins the frozen-backbone warm-up: what it holds fixed, when it lets go, and what the LR does.
+"""Pins the frozen-backbone warm-up: what it holds fixed, when it lets go, and what the LR does;
+and the whole-run encoder freeze a probe uses (`freeze_encoder`), which never lets go.
 
 The failure modes worth guarding are all silent. A freeze applied before the optimizer is built
 leaves the backbone out of it permanently; a freeze re-derived from the config rather than the
@@ -232,6 +233,43 @@ def test_resuming_past_the_boundary_comes_back_unfrozen(tmp_path: Path) -> None:
     assert _param(resumed.algorithm.model, "blocks.0.weight").requires_grad
 
 
+# ---------------------------------------------------------------- the whole-run freeze (a probe)
+
+
+@pytest.mark.unit
+def test_freeze_encoder_trains_the_head_alone(tmp_path: Path) -> None:
+    """Every model tensor, stem included, stays bit-identical; the head moves; the optimizer holds
+    nothing but the head."""
+    trainer = _trainer(tmp_path, max_steps=5, freeze_encoder=True, weight_decay=0.5)
+    model = trainer.algorithm.model
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    head_before = _param(trainer.algorithm, "head.weight").detach().clone()
+    optimised = {id(p) for group in trainer.optimizer.param_groups for p in group["params"]}
+    head = {id(p) for n, p in trainer.algorithm.named_parameters() if n.startswith("head.")}
+    assert optimised == head
+
+    trainer.train()
+
+    for name, parameter in model.named_parameters():
+        assert not parameter.requires_grad, f"{name} was released"
+        assert torch.equal(before[name], parameter), f"frozen {name} moved"
+    head_after = _param(trainer.algorithm, "head.weight")
+    assert not torch.equal(head_before, head_after), "the head did not train"
+
+
+@pytest.mark.unit
+def test_freeze_encoder_holds_across_a_resume(tmp_path: Path) -> None:
+    first = _trainer(tmp_path, max_steps=4, freeze_encoder=True, checkpoint_every=4)
+    initial = {n: p.detach().clone() for n, p in first.algorithm.model.named_parameters()}
+    assert first.train() == 4
+
+    resumed = _trainer(tmp_path, max_steps=8, freeze_encoder=True, checkpoint_every=4)
+    resumed.train()
+    for name, parameter in resumed.algorithm.model.named_parameters():
+        assert not parameter.requires_grad, f"{name} was released by the resume"
+        assert torch.equal(initial[name], parameter), f"{name} moved across the resume"
+
+
 # ---------------------------------------------------------------- configuration
 
 
@@ -242,6 +280,7 @@ def test_resuming_past_the_boundary_comes_back_unfrozen(tmp_path: Path) -> None:
         ({"freeze_backbone_steps": -1}, "freeze_backbone_steps must be >= 0"),
         ({"freeze_backbone_steps": 10}, "must be < max_steps"),
         ({"unfreeze_warmup_steps": -5}, "unfreeze_warmup_steps must be >= 0"),
+        ({"freeze_encoder": True, "freeze_backbone_steps": 3}, "cannot be combined"),
     ],
 )
 def test_invalid_settings_are_rejected(kwargs: dict, message: str) -> None:
@@ -250,8 +289,24 @@ def test_invalid_settings_are_rejected(kwargs: dict, message: str) -> None:
 
 
 @pytest.mark.unit
+def test_freeze_encoder_is_refused_with_lora() -> None:
+    """The freeze covers the adapters, which live inside the model: only the head would train."""
+    from engine.config import LoRAConfig
+    from utils.config import ComponentConfig, RunConfig
+
+    component = ComponentConfig(name="unused", kwargs={})
+    with pytest.raises(ValueError, match="freeze_encoder cannot both be set"):
+        RunConfig(
+            experiment_name="probe", model=component, algorithm=component, data=component,
+            trainer=TrainerConfig(max_steps=10, batch_size=1, freeze_encoder=True),
+            lora=LoRAConfig(rank=4, alpha=8.0),
+        )
+
+
+@pytest.mark.unit
 def test_disabled_by_default(tmp_path: Path) -> None:
     trainer = _trainer(tmp_path, max_steps=2)
     assert trainer.config.freeze_backbone_steps == 0
+    assert not trainer.config.freeze_encoder
     trainer.train()
     assert _param(trainer.algorithm.model, "blocks.0.weight").requires_grad

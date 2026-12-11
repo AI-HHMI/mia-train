@@ -93,10 +93,22 @@ def accumulate(
         if algorithm.prediction_kind == "affinity" and not order.identity else None
     )
 
+    # Each tile is handed over dataset-shaped, (1, L, 1, *patch) in the model's axis order -- every
+    # level of the data config around it, then one channel -- and the encoder's own `prepare_input`
+    # makes of it what training's did: (1, 1, *patch) for a single-scale encoder, the level axis
+    # kept for a multi-scale one, which consumes it even at one level.
+    contexts = grid.context_handles() if grid.context_levels else None
+    axes = "lc" + order.model
+
     tiles = overlapping(grid.tiles, grid.patch, low, shape)
     for index, (native, out) in enumerate(tiles):
-        tile = np.ascontiguousarray(order.to_model(grid.read_image(handle, native)))
-        volumes = torch.from_numpy(tile[None, None]).to(device)
+        levels = (
+            grid.read_image(handle, native)[None] if contexts is None
+            else grid.read_levels(handle, contexts, native)
+        )
+        tile = np.ascontiguousarray(order.to_model(levels, leading=1))
+        batch = torch.from_numpy(tile[None, :, None]).to(device)
+        volumes = algorithm.encoder.prepare_input(batch, axes)
         with torch.autocast(device.type, dtype=torch.bfloat16):
             logits = algorithm.logits(volumes)
         stored = order.to_storage(algorithm.squash(logits.float())[0], leading=1)
@@ -178,9 +190,10 @@ def predict_volume(
 
 
 #: What a dense strategy declares. `input_axes` is the axis order it was trained on (tiles are
-#: handed over in that order, `AxisOrder`); an affinity strategy also has `offsets`, one a channel.
+#: handed over in that order, `AxisOrder`), and `encoder.prepare_input` turns a tile into what its
+#: `logits` reads; an affinity strategy also has `offsets`, one a channel.
 DENSE_PROTOCOL = ("logits", "squash", "squash_convention", "prediction_kind", "prediction_channels",
-                  "input_axes")
+                  "input_axes", "encoder")
 
 
 class DensePredictor:

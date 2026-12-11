@@ -58,7 +58,16 @@ class RunConfig:
         initialised head from disturbing a pretrained encoder -- and LoRA answers it more strongly,
         since a zero-initialised delta means the encoder starts as an exact identity to its
         pretrained self rather than merely being held still for a while.
+
+        `[lora]` and `[trainer].freeze_encoder` are mutually exclusive too. The adapters live
+        inside the model, so the freeze holds them at zero and only the head trains.
         """
+        if self.lora.enabled() and self.trainer.freeze_encoder:
+            raise ValueError(
+                "[lora] and [trainer].freeze_encoder cannot both be set. freeze_encoder holds "
+                "every tensor of the model fixed, the adapters included, so the run would train "
+                "the head alone and the adapters would stay at zero."
+            )
         if self.lora.enabled() and self.trainer.freeze_backbone_steps > 0:
             raise ValueError(
                 "[lora] and [trainer].freeze_backbone_steps cannot both be set. LoRA freezes the "

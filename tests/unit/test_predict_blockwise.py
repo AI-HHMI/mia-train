@@ -34,6 +34,7 @@ class _Grid:
     """Enough of `VolumeGrid` for both paths: a lattice of half-overlapping tiles, fixed reads."""
 
     patch = [8, 8, 8]
+    context_levels = ()                          # single-scale: no coarser levels
     output_shape = (24, 20, 16)
     effective_voxel = [1.0, 1.0, 1.0]
     axes = "zyx"
@@ -59,9 +60,19 @@ class _Grid:
         return self._reads[tuple(origin)]
 
 
+class _SingleScale:
+    """An encoder's `prepare_input` as every single-scale 3D encoder has it."""
+
+    def prepare_input(self, batch, axes):
+        from models.base import single_scale_volumes
+
+        return single_scale_volumes(self, batch, axes)
+
+
 class _Algorithm:
     """Three channels of a deterministic function of the tile; counts the tiles it runs."""
 
+    encoder = _SingleScale()
     prediction_kind = "affinity"
     prediction_channels = 3
     squash_convention = "sigmoid(0.2 * logit)"

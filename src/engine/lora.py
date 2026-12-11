@@ -46,7 +46,7 @@ from .optimizer import is_stem
 logger = logging.getLogger(__name__)
 
 # Modules whose parameters `train_norms` opens. Decided by type rather than by name because the
-# naming here is not reliable: `muvit3d` holds a LayerNorm inside an `nn.Sequential`, so its gain is
+# naming here is not reliable: `muvit` holds a LayerNorm inside an `nn.Sequential`, so its gain is
 # called `patch_proj.0.1.weight` with no "norm" anywhere in it -- the same reason
 # `engine.optimizer.wd_scale` decides by rank instead of by name.
 _NORM_TYPES = (nn.LayerNorm, nn.GroupNorm, RMSNorm, LayerScale)

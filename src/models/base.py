@@ -228,3 +228,47 @@ def single_scale_volumes(model: nn.Module, batch: torch.Tensor, axes: str) -> to
     if volumes.dim() == 4:  # axis order declared no channel; add a singleton
         volumes = volumes.unsqueeze(1)
     return volumes
+
+
+def multi_scale_volumes(
+    model: nn.Module, batch: torch.Tensor, axes: str, num_levels: int
+) -> torch.Tensor:
+    """(B, *axes) -> (B, L, C, D, H, W): the `prepare_input` of every multi-scale 3D encoder.
+
+    The counterpart of `single_scale_volumes`. A multi-scale encoder wants the level axis, so what
+    it enforces instead is that the batch carries exactly the `num_levels` it was configured for:
+    its level-wise parameters and geometry are indexed positionally, so a batch with a different
+    number of levels would be silently mismatched with them. The level axis moves to position 1
+    and the channel axis is made explicit, whatever order the dataset declared.
+    """
+    if "l" not in axes:
+        raise ValueError(f"axis order must contain 'l' (scale level), got {axes!r}")
+
+    remainder = axes.replace("l", "", 1)
+    if not (len(remainder) == 3 or (len(remainder) == 4 and remainder[0] == "c")):
+        raise ValueError(
+            f"axis order {axes!r} is not usable by a 3D encoder: after the level axis it must "
+            'be three spatial axes, optionally preceded by \'c\' (e.g. "lzyx" or "lcxyz"), '
+            f"got {remainder!r}"
+        )
+
+    expected_dims = len(axes) + 1
+    if batch.dim() != expected_dims:
+        raise ValueError(
+            f"axis order {axes!r} implies a {expected_dims}-D batch (batch + {len(axes)} "
+            f"axes), got {tuple(batch.shape)}; it must match the dataset's output_axes"
+        )
+
+    level_dim = axes.index("l") + 1
+    levels = batch.shape[level_dim]
+    if levels != num_levels:
+        raise ValueError(
+            f"{type(model).__name__} is configured for {num_levels} scale levels, but this batch "
+            f"carries {levels} on axis 'l' (shape {tuple(batch.shape)}). Configure the dataset "
+            "with one resolution per level, in the model's level order."
+        )
+
+    volumes = batch.movedim(level_dim, 1)
+    if volumes.dim() == 5:  # axis order declared no channel; add a singleton
+        volumes = volumes.unsqueeze(2)
+    return volumes

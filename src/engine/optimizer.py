@@ -18,7 +18,7 @@ from .config import LR_SCHEDULES, TrainerConfig
 _BLOCK_INDEX = re.compile(r"(?:^|\.)blocks\.(\d+)\.")
 
 # The stem: everything the first block reads. Named rather than inferred because the models here
-# disagree -- the ViTs call it `patch_embed` and hold learned tokens beside it, while `muvit3d`
+# disagree -- the ViTs call it `patch_embed` and hold learned tokens beside it, while `muvit`
 # projects each scale level through `patch_proj` and adds a `level_embed`.
 # `tests/unit/test_engine_optimizer.py` builds every registered model and checks its stem is
 # recognised, so a model whose stem is named something else fails loudly instead of silently
@@ -94,7 +94,7 @@ def wd_scale(name: str, parameter: nn.Parameter, config: TrainerConfig) -> float
     Decided by *rank*, not by name. A parameter with fewer than two dimensions has no matrix norm
     for decay to regularize -- it is a bias, a normalization gain, a LayerScale gamma, or a set of
     rotary frequencies -- and shrinking it just drags the layer toward the identity. Rank is also
-    the only rule that survives the naming here: `muvit3d` holds a LayerNorm inside an
+    the only rule that survives the naming here: `muvit` holds a LayerNorm inside an
     `nn.Sequential`, so its gain is called `patch_proj.0.1.weight` with no "norm" anywhere in it,
     and `ViT3D`'s learned rotary frequencies are `blocks.0.rotary.inv_freqs.0`.
 

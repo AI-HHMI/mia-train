@@ -33,7 +33,7 @@ def _tiny(**overrides: Any) -> MuViT3D:
 @pytest.mark.unit
 def test_registered_under_its_name():
     assert ModelRegistry.build(
-        "muvit3d", levels=(1, 4), img_size=(16, 16, 16), patch_size=(8, 8, 8), embed_dim=32,
+        "muvit", levels=(1, 4), img_size=(16, 16, 16), patch_size=(8, 8, 8), embed_dim=32,
         depth=1, num_heads=2,
     ).num_levels == 2
 

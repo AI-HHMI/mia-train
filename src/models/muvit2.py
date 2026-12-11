@@ -1,0 +1,239 @@
+# Ported from the Weigert lab's `muvit` package (repository muvit-dev, commit ff4c38b):
+# Copyright (c) 2025-2026, Albert Dominguez Mantes, Martin Weigert, BSD 3-Clause License.
+# Their notice, with the license's conditions and disclaimer, is in src/layers/muvit2/LICENSE.
+"""muvit2: the Weigert lab's multi-resolution encoder, ported so its checkpoints load and fine-tune.
+
+A port of `muvit.encoders.MuViTEncoder3d` (muvit-dev ff4c38b, a private repository), restricted to
+the variant their isoorg MAE checkpoints use: continuous scale embedding, axial trainable RoPE
+shared by every layer, attention over all tokens, nanometre units. It is not the paper
+reimplementation in `models.muvit` -- that one has per-level projections, learned level embeddings,
+a final norm and coordinates in finest-level pixels, and cannot load these weights.
+
+What the architecture does, in one paragraph. Each scale level is a crop of the same voxel count at
+its own voxel size, all centred on one point, so a coarser level covers a proportionally larger
+region. Every level is cut into patches and embedded by ONE shared projection; a small MLP of
+`log10(voxel size)` is added to each level's tokens to say which level they came from; and all
+levels' tokens attend jointly, with a rotary embedding on each patch centre's physical position in
+nanometres. Two patches at the same place therefore share a position whatever their level, which is
+what lets fine tokens draw on the coarse level's wider context. There is no final norm: the encoder
+hands out the last layer's residual stream, and `layer_patch_features` the residual stream after
+each requested layer, as their segmentation decoders read it.
+
+Geometry. The crops are taken as concentric -- each level's box centred on the origin, `voxel size x
+crop size` wide -- which is what miao's multi-scale samples are up to its floor rounding of the
+coarser read origins (0-3 voxels of the finest level for a 4x level), and exactly what
+`prediction.grid` reads. Their pipeline passes measured world boxes instead; RoPE sees only
+position differences, so the two agree wherever the crops are concentric.
+
+Parameter names follow this repo's conventions where they carry meaning -- the stack is `blocks` and
+the stem `patch_embed` plus `level_embed`, which the layerwise learning rate and the frozen-backbone
+warm-up read (`engine.optimizer`) -- and are theirs inside a block (`attn.to_q`, `ff.ff.0.0`, ...).
+Their encoder's `proj`, `scale_embed` and `layers` are renamed to those three when their `model.pth`
+is converted for `[init]`, which also keeps one copy of the shared rotary frequencies: their state
+dict repeats them under every layer, and here they are one set of parameters.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import cast
+
+import torch
+import torch.nn as nn
+
+from layers.muvit2.blocks import ContinuousScaleEmbedding, TransformerRoPELayer
+from layers.muvit2.rope import AxialRoPE
+
+from .base import BaseModel, multi_scale_volumes
+from .registry import ModelRegistry
+
+SPATIAL_RANK = 3
+
+
+@ModelRegistry.register("muvit2")
+class MuViT2Encoder3D(BaseModel):
+    """The muvit2 encoder over `len(voxel_sizes)` concentric levels, finest first.
+
+    `voxel_sizes` are the levels' voxel sizes in nanometres, per spatial axis in `spatial_axes`
+    order, and must be the resolutions the dataset delivers, in the same order -- the scale
+    embedding and the rotary coordinates are computed from them. `spatial_axes` is the order the
+    checkpoint was trained in (their stores are z, y, x): the patch projection and the per-axis
+    rotary frequencies are not symmetric in the axes, so `prepare_input` refuses a batch laid out
+    otherwise.
+    """
+
+    voxel_sizes: torch.Tensor
+
+    def __init__(
+        self,
+        voxel_sizes: Sequence[Sequence[float]],
+        rotary_lambda_min: float,
+        rotary_lambda_max: float,
+        patch_size: int = 8,
+        in_chans: int = 1,
+        embed_dim: int = 768,
+        depth: int = 12,
+        num_heads: int = 12,
+        ff_mult: int = 4,
+        spatial_axes: str = "zyx",
+    ) -> None:
+        super().__init__()
+        sizes = torch.tensor(
+            [[float(v) for v in level] for level in voxel_sizes], dtype=torch.float32
+        )
+        if sizes.ndim != 2 or sizes.shape[1] != SPATIAL_RANK or not len(sizes):
+            raise ValueError(
+                f"voxel_sizes must be one [z, y, x]-style triple per level, got {voxel_sizes}"
+            )
+        if (
+            (sizes <= 0).any()
+            or (sizes[1:] < sizes[:-1]).any()
+            or (sizes[1:] == sizes[:-1]).all(dim=1).any()
+        ):
+            raise ValueError(
+                f"voxel_sizes must be positive and strictly coarser level by level, finest first "
+                f"(miao's order), got {sizes.tolist()}"
+            )
+        if sorted(spatial_axes) != ["x", "y", "z"]:
+            raise ValueError(f"spatial_axes must order x, y and z, got {spatial_axes!r}")
+        if embed_dim % num_heads:
+            raise ValueError(f"embed_dim {embed_dim} must divide by num_heads {num_heads}")
+        self.patch_size = (patch_size,) * SPATIAL_RANK
+        self.in_chans = in_chans
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.ff_mult = ff_mult
+        self.spatial_axes = spatial_axes
+        # Configuration, not weights: non-persistent, so checkpoints carry only what was learned.
+        self.register_buffer("voxel_sizes", sizes, persistent=False)
+
+        self.patch_embed = nn.Sequential(
+            nn.Linear(in_chans * patch_size**SPATIAL_RANK, embed_dim), nn.LayerNorm(embed_dim)
+        )
+        self.level_embed = ContinuousScaleEmbedding(embed_dim, SPATIAL_RANK)
+        rope = AxialRoPE(
+            SPATIAL_RANK, embed_dim // num_heads, rotary_lambda_min, rotary_lambda_max
+        )
+        self.blocks = nn.ModuleList(
+            TransformerRoPELayer(embed_dim, num_heads, ff_mult, rope) for _ in range(depth)
+        )
+
+    @property
+    def num_levels(self) -> int:
+        return int(self.voxel_sizes.shape[0])
+
+    def prepare_input(self, batch: torch.Tensor, axes: str) -> torch.Tensor:
+        """(B, *axes) -> (B, L, C, D, H, W); refuses a level count or axis order not built for."""
+        spatial = "".join(axis for axis in axes if axis in "xyz")
+        if spatial != self.spatial_axes:
+            raise ValueError(
+                f"{type(self).__name__} was trained on {self.spatial_axes!r} crops, but the batch "
+                f"is {axes!r}; set the dataset's output_axes to put the spatial axes in that order"
+            )
+        return multi_scale_volumes(self, batch, axes, self.num_levels)
+
+    def _check(self, volumes: torch.Tensor) -> tuple[int, ...]:
+        """The patch grid of a (B, L, C, D, H, W) input, refusing one this model cannot embed."""
+        expected = (self.num_levels, self.in_chans)
+        if volumes.dim() != 3 + SPATIAL_RANK or volumes.shape[1:3] != expected:
+            raise ValueError(
+                f"expected (B, {self.num_levels}, {self.in_chans}, D, H, W), got "
+                f"{tuple(volumes.shape)}"
+            )
+        spatial = volumes.shape[3:]
+        if any(s % p for s, p in zip(spatial, self.patch_size, strict=True)):
+            raise ValueError(
+                f"crop {tuple(spatial)} is not a whole number of {self.patch_size} patches"
+            )
+        return tuple(s // p for s, p in zip(spatial, self.patch_size, strict=True))
+
+    def patch_coords(self, spatial: Sequence[int]) -> torch.Tensor:
+        """Patch-centre positions in nanometres for concentric levels -> (L * patches, 3) float64.
+
+        Their `get_patch_coords` on their default box: level l spans `voxel size x crop` about the
+        origin and its patch grid is laid evenly over that span, patch centres at (i + 0.5) / n.
+        """
+        device = self.voxel_sizes.device
+        extent = self.voxel_sizes.double() * torch.tensor(
+            list(spatial), dtype=torch.float64, device=device
+        )
+        grids = [
+            (torch.arange(s // p, dtype=torch.float64, device=device) + 0.5) / (s // p)
+            for s, p in zip(spatial, self.patch_size, strict=True)
+        ]
+        fractions = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).reshape(1, -1, 3)
+        coords = extent[:, None, :] * (fractions - 0.5)  # (L, patches, 3)
+        return coords.reshape(-1, SPATIAL_RANK)
+
+    def embed(self, volumes: torch.Tensor) -> torch.Tensor:
+        """(B, L, C, D, H, W) -> (B, L * patches, D): the shared patch projection, plus each level's
+        scale embedding."""
+        gd, gh, gw = self._check(volumes)
+        pd, ph, pw = self.patch_size
+        batch, levels, channels = volumes.shape[:3]
+        # Their patch layout, (p1 p2 p3 c): the patch's own axes first, the channel last.
+        x = volumes.reshape(batch, levels, channels, gd, pd, gh, ph, gw, pw)
+        x = x.permute(0, 1, 3, 5, 7, 4, 6, 8, 2).reshape(batch, levels, gd * gh * gw, -1)
+        x = self.level_embed(self.patch_embed(x), self.voxel_sizes)
+        return x.flatten(1, 2)
+
+    def encode(
+        self, volumes: torch.Tensor, layers: Sequence[int] = ()
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """(B, L, C, D, H, W) -> every level's final tokens (B, N, D), and the tokens after each
+        block in `layers`."""
+        x = self.embed(volumes)
+        first = cast(TransformerRoPELayer, self.blocks[0])  # `nn.ModuleList` items are untyped
+        rotary = first.attn.rope.prepare(self.patch_coords(volumes.shape[3:]))
+        taken = []
+        for index, layer in enumerate(self.blocks):
+            x = layer(x, rotary)
+            if index in layers:
+                taken.append(x)
+        return x, taken
+
+    def patch_features(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """The FINEST level's tokens and its patch grid; every level was attended over for them.
+
+        As `MuViT3D.patch_features`: a dense head predicts into the volume it was given, and only
+        the finest level is co-registered with it at its resolution.
+        """
+        grid = self._check(x)
+        tokens, _ = self.encode(x)
+        return tokens[:, : math.prod(grid)], grid
+
+    def layer_patch_features(
+        self, x: torch.Tensor, layers: Sequence[int]
+    ) -> tuple[list[torch.Tensor], tuple[int, ...]]:
+        """The finest level's tokens after each block in `layers`: raw residual stream, no norm."""
+        grid = self._check(x)
+        _, taken = self.encode(x, tuple(layers))
+        return [tokens[:, : math.prod(grid)] for tokens in taken], grid
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Every level's final tokens, (B, L * patches, D)."""
+        return self.encode(x)[0]
+
+    def extra_forward_methods(self) -> tuple[str, ...]:
+        """`encode` is what the dense heads reach the weights through, not `forward`."""
+        return ("encode",)
+
+    def checkpointable_modules(self) -> tuple[nn.Module, ...]:
+        return tuple(self.blocks)
+
+    def flops(self, input_shape: tuple[int, ...]) -> int:
+        """Forward FLOPs for one (L, C, D, H, W) sample: patch projection, attention, MLP."""
+        levels_and_channels = (self.num_levels, self.in_chans)
+        if len(input_shape) != 2 + SPATIAL_RANK or tuple(input_shape[:2]) != levels_and_channels:
+            raise ValueError(
+                f"input_shape must be (levels, channels, D, H, W) = ({self.num_levels}, "
+                f"{self.in_chans}, ...), got {tuple(input_shape)}"
+            )
+        grid = [s // p for s, p in zip(input_shape[2:], self.patch_size, strict=True)]
+        n = self.num_levels * math.prod(grid)
+        d = self.embed_dim
+        patch_volume = self.in_chans * math.prod(self.patch_size)
+        hidden = d * self.ff_mult
+        per_block = 2 * (4 * n * d * d) + 2 * (2 * n * n * d) + 2 * (2 * n * d * hidden)
+        return int(2 * n * patch_volume * d + len(self.blocks) * per_block)

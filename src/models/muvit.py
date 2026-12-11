@@ -38,13 +38,13 @@ import torch.nn as nn
 
 from layers.common.blocks import TransformerBlock
 
-from .base import BaseModel
+from .base import BaseModel, multi_scale_volumes
 from .registry import ModelRegistry
 
 SPATIAL_RANK = 3
 
 
-@ModelRegistry.register("muvit3d")
+@ModelRegistry.register("muvit")
 class MuViT3D(BaseModel):
     """Multi-resolution 3D ViT: one transformer over the tokens of every scale level.
 
@@ -162,40 +162,7 @@ class MuViT3D(BaseModel):
         embeddings are indexed positionally, so a batch with a different number of levels, or the
         same number in a different order, would be silently mismatched with them.
         """
-        if "l" not in axes:
-            raise ValueError(f"axis order must contain 'l' (scale level), got {axes!r}")
-
-        remainder = axes.replace("l", "", 1)
-        if not (len(remainder) == 3 or (len(remainder) == 4 and remainder[0] == "c")):
-            raise ValueError(
-                f"axis order {axes!r} is not usable by a 3D encoder: after the level axis it must "
-                'be three spatial axes, optionally preceded by \'c\' (e.g. "lzyx" or "lcxyz"), '
-                f"got {remainder!r}"
-            )
-
-        expected_dims = len(axes) + 1
-        if batch.dim() != expected_dims:
-            raise ValueError(
-                f"axis order {axes!r} implies a {expected_dims}-D batch (batch + {len(axes)} "
-                f"axes), got {tuple(batch.shape)}; it must match the dataset's output_axes"
-            )
-
-        level_dim = axes.index("l") + 1
-        levels = batch.shape[level_dim]
-        if levels != self.num_levels:
-            raise ValueError(
-                f"{type(self).__name__} is configured for {self.num_levels} scale levels "
-                f"{self.levels}, but this batch carries {levels} on axis 'l' (shape "
-                f"{tuple(batch.shape)}). Configure the dataset with one resolution per level, in "
-                "the same order as `levels`."
-            )
-
-        # Move the level axis to position 1 and make the channel axis explicit, so the rest of
-        # this class can assume (B, L, C, D, H, W) whatever order the dataset declared.
-        volumes = batch.movedim(level_dim, 1)
-        if volumes.dim() == 5:  # axis order declared no channel; add a singleton
-            volumes = volumes.unsqueeze(2)
-        return volumes
+        return multi_scale_volumes(self, batch, axes, self.num_levels)
 
     def default_bbox(self, batch_size: int, device: torch.device) -> torch.Tensor:
         """World-coordinate extents for concentric crops -> (B, L, 2, 3).

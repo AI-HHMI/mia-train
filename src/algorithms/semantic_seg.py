@@ -288,14 +288,11 @@ class SemanticSegmentation(DenseDecoding, BaseAlgorithm):
                 f"labels imply a {expected_dims}-D batch from axis order {label_axes!r}, got "
                 f"{tuple(labels.shape)}"
             )
+        # A multi-scale batch carries one label array per level; the FINEST, index 0, is the target,
+        # for the reasons `affinity_seg._prepare_labels` gives: it is the level co-registered with a
+        # multi-scale encoder's dense output, and miao orders levels fine-to-coarse.
         level_dim = label_axes.index("l") + 1
-        levels = labels.shape[level_dim]
-        if levels != 1:
-            raise ValueError(
-                f"semantic targets are single-scale, but this batch carries {levels} levels on "
-                f"axis 'l' (shape {tuple(labels.shape)})"
-            )
-        labels = labels.squeeze(level_dim).long()
+        labels = labels.select(level_dim, 0).long()
         ignored: torch.Tensor = self.ignored_ids  # type: ignore[assignment]
         if ignored.numel():
             labels = labels.masked_fill(torch.isin(labels, ignored), self.ignore_index)
@@ -414,7 +411,7 @@ class SemanticSegmentation(DenseDecoding, BaseAlgorithm):
         volumes: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         """One slab's `_terms`: scores of voxels `span` of the first axis, against their labels."""
-        scores = self._decode(tokens, grid, volumes.shape[2:], volumes, span=span)
+        scores = self._decode(tokens, grid, labels.shape[1:], volumes, span=span)
         return self._terms(scores, labels[:, span[0] : span[1]])
 
     def _step(self, batch: Any) -> dict[str, torch.Tensor]:
@@ -425,14 +422,16 @@ class SemanticSegmentation(DenseDecoding, BaseAlgorithm):
             )
         volumes = self.encoder.prepare_input(batch[self.input_key], self.input_axes)
         labels = self._prepare_labels(batch[self.label_key])
-        if labels.shape[0] != volumes.shape[0] or labels.shape[1:] != volumes.shape[2:]:
+        # The spatial axes are the last ones under both encoder layouts, (B, C, *spatial) and a
+        # multi-scale (B, L, C, *spatial), so they are taken from the end.
+        size = volumes.shape[-self.spatial_rank:]
+        if labels.shape[0] != volumes.shape[0] or labels.shape[1:] != size:
             raise ValueError(
                 f"label crop {tuple(labels.shape)} does not match the image crop "
                 f"{tuple(volumes.shape)} it must be co-registered with"
             )
 
         tokens, grid = self._encode(volumes)
-        size = volumes.shape[2:]
         if self.decode_chunks == 1:
             if self.checkpoint_decoder:
                 scores = checkpoint(self._decode, tokens, grid, size, volumes, use_reentrant=False)
