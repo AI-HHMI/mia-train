@@ -480,7 +480,7 @@ def run_volume(
             attrs={"kind": predictor.kind, **predictor.attrs,
                    **shared_attrs(grid, run_dir, step, data_config)},
             geometry=geometry, block=block_shape(block, grid.rank),
-            worker=worker, workers=workers,
+            worker=worker, workers=workers, argmax=predictor.argmax,
         )
         return
 
@@ -585,8 +585,6 @@ def main() -> None:
         raise SystemExit("--no-truth and --truth-only together would write nothing")
     if args.argmax and args.truth_only:
         raise SystemExit("--argmax ranks a prediction's class scores, and --truth-only makes none")
-    if args.argmax and args.block is not None:
-        raise SystemExit("--argmax needs the whole-region path; --block writes class scores")
 
     from miao.config import load_config
 

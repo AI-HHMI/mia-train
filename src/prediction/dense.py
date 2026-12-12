@@ -61,6 +61,13 @@ def overlapping(
     ]
 
 
+def _free(device: torch.device) -> int:
+    """Bytes a new tensor can take: the driver's free memory plus what the caching allocator holds
+    unused, such as the previous block's sums."""
+    unused = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return torch.cuda.mem_get_info(device)[0] + unused
+
+
 @torch.no_grad()
 def accumulate(
     algorithm: Any,
@@ -82,9 +89,9 @@ def accumulate(
     """
     handle = grid.image_handle() if handle is None else handle
     channels = int(algorithm.prediction_channels)
-    total = np.zeros((channels, *shape), dtype=np.float32)
-    weight = np.zeros((1, *shape), dtype=np.float32)
-    single = blend_weight(tuple(grid.patch))[None]
+    total: torch.Tensor
+    weight: torch.Tensor
+    single: torch.Tensor
     # Tiles reach the model in the axis order it was trained on, and its output returns to the
     # store's; an affinity channel is re-indexed with its axis. A no-op when the two orders agree.
     order = AxisOrder.of(grid, algorithm)
@@ -102,7 +109,18 @@ def accumulate(
         stored = order.to_storage(algorithm.squash(logits.float())[0], leading=1)
         if remap is not None:
             stored = stored[remap]
-        stored = stored.cpu().numpy()
+        stored = stored.contiguous()
+        if index == 0:
+            # The sums stay on the GPU when they fit beside the forward pass, whose memory is
+            # reserved by now: no host copy of each tile and no single-threaded host add, which
+            # cost ~5x the forward at 75 channels. Otherwise (a large whole region) on the host.
+            need = (channels + 1) * int(np.prod(shape)) * 4
+            fits = device.type == "cuda" and need < 0.9 * _free(device)
+            on = device if fits else torch.device("cpu")
+            total = torch.zeros((channels, *shape), dtype=torch.float32, device=on)
+            weight = torch.zeros((1, *shape), dtype=torch.float32, device=on)
+            single = torch.from_numpy(blend_weight(tuple(grid.patch))[None]).to(on)
+        stored = stored.to(total.device)
 
         inside = tuple(
             slice(max(o, lo) - o, min(o + p, lo + s) - o)
@@ -117,7 +135,7 @@ def accumulate(
         weight[(slice(None), *window)] += single[part]
         if progress and ((index + 1) % 25 == 0 or index + 1 == len(tiles)):
             print(f"  {index + 1}/{len(tiles)}", flush=True)
-    return total, weight, len(tiles)
+    return total.cpu().numpy(), weight.cpu().numpy(), len(tiles)
 
 
 def blend(total: np.ndarray, weight: np.ndarray) -> np.ndarray:

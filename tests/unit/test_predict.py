@@ -925,7 +925,6 @@ def test_argmax_is_refused_for_channels_that_are_not_classes():
 @pytest.mark.parametrize("flags, message", [
     (["--no-truth", "--truth-only"], "would write nothing"),
     (["--argmax", "--truth-only"], "makes none"),
-    (["--argmax", "--block", "64"], "whole-region path"),
 ])
 def test_output_flags_that_contradict_each_other_are_refused(tmp_path, monkeypatch, flags, message):
     import predict

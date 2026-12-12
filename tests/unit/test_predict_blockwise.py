@@ -130,6 +130,30 @@ def test_blocks_reproduce_the_whole_region_path_bit_for_bit(tmp_path, block):
     assert np.array_equal(_bits(blocked), _bits(_whole()))
 
 
+class _Classes(_Algorithm):
+    """The same three channels as class scores, softmax-squashed."""
+
+    prediction_kind = "class_scores"
+
+    @staticmethod
+    def squash(logits):
+        return torch.softmax(logits, dim=1)
+
+
+@pytest.mark.parametrize("block", [(4, 4, 4), (8, 12, 16), (99, 99, 99)])
+def test_blocked_argmax_reproduces_the_whole_region_labelling(tmp_path, block):
+    """Argmax looks at one voxel's sums, and a block's sums are the whole region's: no seam."""
+    path = predict_blocks(
+        _Classes(), _Grid(), torch.device("cpu"), path=tmp_path / "v.zarr",
+        attrs={**ATTRS, "kind": "class_labels"}, geometry=GEOMETRY, block=block,
+        chunks=CHUNKS[1:], argmax=True,
+    )
+    blocked = zarr.open_array(str(path / "s0"), mode="r")[:]
+    whole = predict_volume(_Classes(), _Grid(), torch.device("cpu"), argmax=True)
+    assert blocked.dtype == whole.dtype == np.uint8
+    assert np.array_equal(blocked, whole)
+
+
 @pytest.mark.parametrize("block", [(4, 4, 4), (8, 12, 16), (99, 99, 99)])
 def test_a_flush_last_tile_leaves_no_seam_either(tmp_path, block):
     """It overlaps the tile before it by more than half a window; the cut must still not show."""
