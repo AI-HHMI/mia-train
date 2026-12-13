@@ -105,6 +105,8 @@ class MuViT2Encoder3D(BaseModel):
         self.num_heads = num_heads
         self.ff_mult = ff_mult
         self.spatial_axes = spatial_axes
+        self.rotary_lambda_min = rotary_lambda_min
+        self.rotary_lambda_max = rotary_lambda_max
         # Configuration, not weights: non-persistent, so checkpoints carry only what was learned.
         self.register_buffer("voxel_sizes", sizes, persistent=False)
 
@@ -122,6 +124,11 @@ class MuViT2Encoder3D(BaseModel):
     @property
     def num_levels(self) -> int:
         return int(self.voxel_sizes.shape[0])
+
+    @property
+    def patch_volume(self) -> int:
+        """Number of values in one patch, i.e. the width of a per-patch reconstruction."""
+        return self.in_chans * math.prod(self.patch_size)
 
     def prepare_input(self, batch: torch.Tensor, axes: str) -> torch.Tensor:
         """(B, *axes) -> (B, L, C, D, H, W); refuses a level count or axis order not built for."""
@@ -166,26 +173,45 @@ class MuViT2Encoder3D(BaseModel):
         coords = extent[:, None, :] * (fractions - 0.5)  # (L, patches, 3)
         return coords.reshape(-1, SPATIAL_RANK)
 
-    def embed(self, volumes: torch.Tensor) -> torch.Tensor:
-        """(B, L, C, D, H, W) -> (B, L * patches, D): the shared patch projection, plus each level's
-        scale embedding."""
+    def patchify(self, volumes: torch.Tensor) -> torch.Tensor:
+        """(B, L, C, D, H, W) -> (B, L * patches, patch_volume): every level cut into its patches.
+
+        Their patch layout, (p1 p2 p3 c): the patch's own axes first, the channel last. It is what
+        the patch projection reads, and the target a masked autoencoder reconstructs.
+        """
         gd, gh, gw = self._check(volumes)
         pd, ph, pw = self.patch_size
         batch, levels, channels = volumes.shape[:3]
-        # Their patch layout, (p1 p2 p3 c): the patch's own axes first, the channel last.
         x = volumes.reshape(batch, levels, channels, gd, pd, gh, ph, gw, pw)
-        x = x.permute(0, 1, 3, 5, 7, 4, 6, 8, 2).reshape(batch, levels, gd * gh * gw, -1)
+        return x.permute(0, 1, 3, 5, 7, 4, 6, 8, 2).reshape(batch, levels * gd * gh * gw, -1)
+
+    def embed(self, volumes: torch.Tensor) -> torch.Tensor:
+        """(B, L, C, D, H, W) -> (B, L * patches, D): the shared patch projection, plus each level's
+        scale embedding."""
+        x = self.patchify(volumes).unflatten(1, (volumes.shape[1], -1))
         x = self.level_embed(self.patch_embed(x), self.voxel_sizes)
         return x.flatten(1, 2)
 
     def encode(
-        self, volumes: torch.Tensor, layers: Sequence[int] = ()
+        self,
+        volumes: torch.Tensor,
+        layers: Sequence[int] = (),
+        keep: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """(B, L, C, D, H, W) -> every level's final tokens (B, N, D), and the tokens after each
-        block in `layers`."""
+        block in `layers`.
+
+        `keep`, (B, K) indices into the joint sequence, runs the blocks on those tokens alone, each
+        at its own position: the visible patches of masked autoencoding. Their tokens come back in
+        `keep`'s order.
+        """
         x = self.embed(volumes)
+        coords = self.patch_coords(volumes.shape[3:])
+        if keep is not None:
+            x = torch.gather(x, 1, keep.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
+            coords = coords[keep]
         first = cast(TransformerRoPELayer, self.blocks[0])  # `nn.ModuleList` items are untyped
-        rotary = first.attn.rope.prepare(self.patch_coords(volumes.shape[3:]))
+        rotary = first.attn.rope.prepare(coords)
         taken = []
         for index, layer in enumerate(self.blocks):
             x = layer(x, rotary)

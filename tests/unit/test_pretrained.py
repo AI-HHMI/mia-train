@@ -566,3 +566,59 @@ def test_prefix_filtered_keys_are_reported_not_silently_dropped(tmp_path):
     assert report.filtered_by_prefix == ["head.weight"]
     assert "1 filtered out by prefix" in report.summary()
     assert report.copied, "the prefix should still have matched the encoder"
+
+
+# ---------------------------------------------------------------- shared tensors
+
+
+class _TwoBranches(nn.Module):
+    """Two branches holding one layer, the way muvit2's blocks hold one rotary embedding."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        shared = nn.Linear(4, 4)
+        self.first = nn.Sequential(shared)
+        self.second = nn.Sequential(shared)
+        self.head = nn.Linear(4, 2)
+
+
+@pytest.mark.unit
+def test_a_checkpoint_that_repeats_a_shared_tensor_loads_it_as_one(tmp_path):
+    """`state_dict` lists a shared layer under every branch and `named_parameters` once. Matched
+    name by name, the second listing was a leftover, and a run's own checkpoint failed `[init]`."""
+    torch.manual_seed(0)
+    source, target = _TwoBranches(), _TwoBranches()
+    assert set(source.state_dict()) - {name for name, _ in source.named_parameters()} == {
+        "second.0.weight", "second.0.bias"
+    }
+    torch.save(source.state_dict(), tmp_path / "run.pth")
+
+    report = load_pretrained(target, tmp_path / "run.pth")
+    assert not report.unused and not report.kept_initial
+    assert report.shared_copies == ["second.0.weight", "second.0.bias"]
+    assert "2 further copies of shared tensors" in report.summary()
+    for name, tensor in target.state_dict().items():
+        assert torch.equal(tensor, source.state_dict()[name]), name
+
+
+@pytest.mark.unit
+def test_a_shared_tensor_loads_from_whichever_of_its_names_the_checkpoint_uses(tmp_path):
+    torch.manual_seed(0)
+    source, target = _TwoBranches(), _TwoBranches()
+    state = {k: v for k, v in source.state_dict().items() if not k.startswith("first.")}
+    torch.save(state, tmp_path / "other_name.pth")
+
+    report = load_pretrained(target, tmp_path / "other_name.pth")
+    assert not report.unused and not report.kept_initial
+    assert torch.equal(target.first[0].weight, source.first[0].weight)
+
+
+@pytest.mark.unit
+def test_copies_of_a_shared_tensor_that_disagree_are_refused(tmp_path):
+    """A checkpoint whose model kept the two apart computes another function than this one."""
+    state = _TwoBranches().state_dict()
+    state["second.0.weight"] = state["second.0.weight"] + 1.0
+    torch.save(state, tmp_path / "untied.pth")
+
+    with pytest.raises(ValueError, match="shares as one tensor"):
+        load_pretrained(_TwoBranches(), tmp_path / "untied.pth", strict=False)

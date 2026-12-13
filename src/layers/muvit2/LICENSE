@@ -1,5 +1,6 @@
 rope.py and blocks.py in this directory and src/models/muvit2.py are ported from the `muvit` package of
-the Weigert lab (repository muvit-dev, commit ff4c38b). That package's license follows, unchanged.
+the Weigert lab (repository muvit-dev, commit ff4c38b), and src/algorithms/muvit2_mae.py follows its masked
+autoencoder. That package's license follows, unchanged.
 
 BSD 3-Clause License
 

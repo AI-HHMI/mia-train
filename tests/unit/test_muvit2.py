@@ -124,23 +124,29 @@ def test_skip_layers_are_the_residual_stream_and_end_at_patch_features():
     assert torch.equal(skips[-1], final)
 
 
-def test_one_copy_of_the_shared_frequencies_is_what_init_loads(tmp_path):
-    """The converted checkpoint's layout: the shared rotary frequencies once, under block 0.
-
-    `load_pretrained` matches against deduplicated parameters, so a copy under every block -- what
-    `state_dict()` lists, and their checkpoint holds -- leaves the others without a home; the
-    conversion drops them after checking they are identical."""
+def test_init_loads_the_shared_frequencies_from_one_copy_or_from_every_block(tmp_path):
+    """The rotary frequencies are one set of parameters that `state_dict()` lists under every
+    block. `[init]` reads both layouts: a checkpoint a run here wrote repeats them under each
+    block (a pretraining run handing its encoder to a fine-tune), and one reduced to a single copy
+    holds them under block 0."""
     source = _model(seed=0)
-    state = {k: v for k, v in source.state_dict().items()
-             if ".attn.rope." not in k or k.startswith("blocks.0.")}
-    torch.save(state, tmp_path / "encoder.pth")
-    target = _model(seed=1)
-    assert not load_pretrained(target, tmp_path / "encoder.pth", strict=True).unused
-    for (name, a), (_, b) in zip(source.named_parameters(), target.named_parameters(), strict=True):
-        assert torch.equal(a, b), name
-    torch.save(source.state_dict(), tmp_path / "every_copy.pth")
-    with pytest.raises(ValueError, match="have no home"):
-        load_pretrained(_model(seed=2), tmp_path / "every_copy.pth", strict=True)
+    with torch.no_grad():  # away from their initial band, so that loading them is visible
+        for frequencies in source.blocks[0].attn.rope.parameters():
+            frequencies.mul_(1.5)
+    every_copy = source.state_dict()
+    one_copy = {k: v for k, v in every_copy.items()
+                if ".attn.rope." not in k or k.startswith("blocks.0.")}
+    assert len(every_copy) - len(one_copy) == 2 * 3     # blocks 1 and 2, three axes each
+    for seed, state in ((1, one_copy), (2, every_copy)):
+        torch.save(state, tmp_path / "encoder.pth")
+        target = _model(seed=seed)
+        report = load_pretrained(target, tmp_path / "encoder.pth", strict=True)
+        assert not report.unused
+        assert len(report.shared_copies) == len(state) - len(one_copy)
+        for (name, a), (_, b) in zip(
+            source.named_parameters(), target.named_parameters(), strict=True
+        ):
+            assert torch.equal(a, b), name
 
 
 def test_voxel_sizes_must_coarsen_level_by_level():
@@ -158,3 +164,48 @@ def test_flops_follow_the_joint_sequence():
     assert model.flops((2, 1, 16, 16, 16)) == 2 * n * 512 * d + 3 * per_block
     with pytest.raises(ValueError, match="levels, channels"):
         model.flops((1, 1, 16, 16, 16))
+
+
+def test_patchify_is_the_layout_the_projection_reads():
+    """Level after level, row-major over the grid, each patch as (p1 p2 p3 c)."""
+    model = _model()
+    volumes = _volumes()
+    patches = model.patchify(volumes)
+    assert patches.shape == (2, 2 * 8, 512)
+    # Patch (1, 0, 1) of level 1: voxels [8:16, 0:8, 8:16], flattened with the channel last.
+    expected = volumes[0, 1, :, 8:16, 0:8, 8:16].permute(1, 2, 3, 0).reshape(-1)
+    assert torch.equal(patches[0, 8 + 5], expected)
+    with torch.no_grad():
+        projected = model.patch_embed(patches.unflatten(1, (2, -1)))
+        embedded = model.level_embed(projected, model.voxel_sizes).flatten(1, 2)
+        assert torch.equal(model.embed(volumes), embedded)
+
+
+def test_encode_runs_on_the_kept_tokens_alone():
+    """What masked autoencoding needs: a token that is not kept cannot reach the kept ones."""
+    model = _model().eval()
+    volumes = _volumes()
+    keep = torch.tensor([[0, 3, 9, 15], [2, 8, 13, 14]])
+    altered = volumes.clone()
+    altered[0, 0, :, 8:16, 8:16, 8:16] += 1.0      # sample 0's token 7, which it does not keep
+    with torch.no_grad():
+        kept, _ = model.encode(volumes, keep=keep)
+        again, _ = model.encode(altered, keep=keep)
+        everything, _ = model.encode(volumes)
+        in_order, _ = model.encode(volumes, keep=torch.arange(16).expand(2, -1))
+    assert kept.shape == (2, 4, 64)
+    assert torch.equal(kept, again)
+    assert torch.equal(in_order, everything)
+    # Fewer tokens attended over, so the kept ones differ from their values in the full sequence.
+    assert not torch.allclose(kept[0], everything[0, keep[0]])
+
+
+def test_kept_tokens_are_placed_by_their_own_coordinates():
+    """Two samples keeping different tokens get different positions: swap the kept sets, and each
+    sample's output follows its tokens."""
+    model = _model().eval()
+    volume = _volumes()[:1].expand(2, -1, -1, -1, -1, -1)      # the same sample twice
+    keep = torch.tensor([[1, 4, 10], [10, 4, 1]])
+    with torch.no_grad():
+        tokens, _ = model.encode(volume, keep=keep)
+    torch.testing.assert_close(tokens[0], tokens[1].flip(0), rtol=1e-5, atol=1e-6)

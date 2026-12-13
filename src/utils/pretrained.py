@@ -18,6 +18,7 @@ Two things this deliberately makes noisy rather than convenient:
 
 from __future__ import annotations
 
+import itertools
 import logging
 import tempfile
 from collections.abc import Sequence
@@ -66,6 +67,9 @@ class LoadReport:
     # head, which is exactly what happened to a pseudo-labelling arm meant to warm-start from the
     # model that produced its labels. Recorded so the count appears in the run's log.
     filtered_by_prefix: list[str] = field(default_factory=list)
+    # Checkpoint keys that repeated a tensor the model shares between modules, beyond the one name
+    # it is matched by (see `_fold_shared_copies`). Neither copied nor unused, so counted here.
+    shared_copies: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         parts = [
@@ -81,6 +85,8 @@ class LoadReport:
         # Appended only when it happened, so a load without a prefix reads exactly as before.
         if self.filtered_by_prefix:
             parts.append(f"{len(self.filtered_by_prefix)} filtered out by prefix")
+        if self.shared_copies:
+            parts.append(f"{len(self.shared_copies)} further copies of shared tensors")
         return ", ".join(parts)
 
 
@@ -318,6 +324,37 @@ def merge_lora_tensors(
     return merged, folded
 
 
+def _fold_shared_copies(
+    checkpoint: dict[str, torch.Tensor], model: nn.Module, path: str | Path
+) -> list[str]:
+    """Reduce, in place, the copies of a tensor `model` shares to the one name it is matched by.
+
+    A module handed to several parents is listed once by `named_parameters` and under every parent
+    by `state_dict`: muvit2 gives one rotary embedding to all its blocks, so a checkpoint written
+    from it repeats the frequencies under each block. Matched name by name, all but one copy would
+    be left without a home. They are one tensor, so the copies must agree. Returns the names
+    removed.
+    """
+    matched_by: dict[int, str] = {}
+    removed: list[str] = []
+    members = itertools.chain(
+        model.named_parameters(remove_duplicate=False), model.named_buffers(remove_duplicate=False)
+    )
+    for name, tensor in members:
+        first = matched_by.setdefault(id(tensor), name)
+        if first == name or name not in checkpoint:
+            continue
+        copy = checkpoint.pop(name)
+        if not torch.equal(checkpoint.setdefault(first, copy), copy):
+            raise ValueError(
+                f"{path} holds different values under {first!r} and {name!r}, which this model "
+                "shares as one tensor. The model that was trained kept them apart, so it is "
+                "configured differently from this one."
+            )
+        removed.append(name)
+    return removed
+
+
 def load_pretrained(
     model: nn.Module,
     path: str | Path,
@@ -357,6 +394,9 @@ def load_pretrained(
     it would discard trained weights rather than sidestep a mismatch: `rope_embed.` at a 3D->3D
     load under superposition RoPE caught the learned depth gate `rope_embed.depth_scale` and reset
     it to zero.
+
+    A tensor the model shares between modules is one destination, whichever of its names the
+    checkpoint lists it under; several copies must agree (see `_fold_shared_copies`).
     """
     if isinstance(skip, str):
         # Matched one character at a time, a string would skip nearly everything.
@@ -381,12 +421,16 @@ def load_pretrained(
                 "a run whose config had a [lora] section."
             )
 
+    shared_copies = _fold_shared_copies(checkpoint, model, path)
+
     # Parameters and buffers together: a model's rotary period tables and masked-bias masks are
     # buffers, and a checkpoint carries them alongside the weights.
     destinations: dict[str, torch.Tensor] = dict(model.named_parameters())
     destinations.update(model.named_buffers())
 
-    report = LoadReport(merged=merged_layers, filtered_by_prefix=filtered_by_prefix)
+    report = LoadReport(
+        merged=merged_layers, filtered_by_prefix=filtered_by_prefix, shared_copies=shared_copies
+    )
     if inflate:
         _fold_release_standardisation(checkpoint, destinations, path, skip, report)
     discarded: list[str] = []

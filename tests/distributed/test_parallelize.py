@@ -271,3 +271,48 @@ def test_a_sharded_muvit2_gives_semantic_seg_the_loss_an_unsharded_one_gives(run
     # result. Every block holds the same rotary module, whose frequencies must train once.
     results = run_distributed(_muvit2_semantic_seg_worker, world_size=2)
     assert all(same and trained for same, trained in results)
+
+
+def _muvit2_mae_worker(rank: int, world_size: int) -> tuple[bool, bool]:
+    """`muvit2_mae` with its encoder sharded inside it: the masked step of an unsharded copy."""
+    import copy
+
+    from algorithms.muvit2_mae import MuViT2MAE
+    from models.muvit2 import MuViT2Encoder3D
+
+    torch.manual_seed(0)
+    model = MuViT2Encoder3D(
+        voxel_sizes=[[1.0] * 3, [4.0] * 3], rotary_lambda_min=2.0, rotary_lambda_max=512.0,
+        patch_size=8, in_chans=1, embed_dim=64, depth=2, num_heads=2,
+    )
+    algorithm = MuViT2MAE(
+        model, input_axes="lczyx", decoder_embed_dim=64, decoder_depth=1, decoder_num_heads=2
+    )
+    batch = {"img": torch.rand(2, 2, 1, 32, 32, 32)}
+    torch.manual_seed(1)                                    # the masks are drawn inside the step
+    expected = float(copy.deepcopy(algorithm).training_step(batch)["loss"])
+
+    dims = ParallelDims(dp_shard=world_size)
+    parallelize_algorithm(algorithm, dims.build_mesh("cpu"), dims)
+    assert isinstance(model.patch_embed[0].weight, DTensor)  # sharded before anything is called
+    torch.manual_seed(1)
+    loss = algorithm(batch)["loss"]
+    same = abs(float(loss) - expected) < 1e-5
+    loss.backward()
+    parameters = dict(algorithm.named_parameters())
+    trained = all(
+        parameters[name].grad is not None
+        for name in (
+            "model.patch_embed.0.weight", "model.blocks.0.attn.to_q.weight",
+            "model.blocks.0.attn.rope.inv_freqs.0", "mask_token", "decoder_head.weight",
+        )
+    )
+    return same, trained
+
+
+@pytest.mark.cpu_dist
+def test_a_sharded_muvit2_gives_muvit2_mae_the_loss_an_unsharded_one_gives(run_distributed):
+    # The step reaches the encoder's weights through `encode` alone, with the visible tokens'
+    # indices; the patches, their coordinates and the voxel sizes need none.
+    results = run_distributed(_muvit2_mae_worker, world_size=2)
+    assert all(same and trained for same, trained in results)

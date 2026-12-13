@@ -8,8 +8,8 @@ import torch.nn as nn
 import torch.utils.data as data
 
 from algorithms.mae import MAE
+from algorithms.masking.masks import random_mask
 from algorithms.registry import AlgorithmRegistry
-from algorithms.simmim import random_mask
 from data.base import BaseDataset
 from models.vit import ViT3D
 

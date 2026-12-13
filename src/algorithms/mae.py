@@ -10,8 +10,8 @@ from layers.common.blocks import TransformerBlock
 from models.vit import SPATIAL_RANK, ViT3D
 
 from .base import BaseAlgorithm
+from .masking.masks import random_mask
 from .registry import AlgorithmRegistry
-from .simmim import random_mask
 
 
 @AlgorithmRegistry.register("mae")
@@ -29,7 +29,7 @@ class MAE(BaseAlgorithm):
     and is discarded before any downstream use.
 
     `mask_granularity` hides blocks of that many patches per axis instead of single patches, drawn
-    as SimMIM draws them (`simmim.random_mask`). 1, the default, is per-patch masking.
+    as SimMIM draws them (`masking.masks.random_mask`). 1, the default, is per-patch masking.
     """
 
     def __init__(
