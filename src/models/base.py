@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -11,6 +11,11 @@ from torch.distributed.tensor.parallel import ParallelStyle
 
 class BaseModel(nn.Module, abc.ABC):
     """Pure architecture definition; exposes parameter counts and FLOP calculators."""
+
+    #: True for an encoder that computes with each sample's own voxel sizes: its `patch_features`
+    #: and `layer_patch_features` then take them as `voxel_sizes`, and whoever drives it must read
+    #: them from the batch (`batch_voxel_sizes`). False for an encoder that is not told them.
+    uses_voxel_sizes: bool = False
 
     @abc.abstractmethod
     def forward(self, *args: Any, **kwargs: Any) -> Any:
@@ -179,6 +184,30 @@ class BaseModel(nn.Module, abc.ABC):
     def tensor_parallel_plan(self) -> dict[str, ParallelStyle] | None:
         """Optional module-path -> ParallelStyle plan for TP; None means unsupported."""
         return None
+
+
+def batch_voxel_sizes(
+    model: nn.Module, batch: Any, key: str = "pixel_size"
+) -> torch.Tensor | None:
+    """A batch's per-sample voxel sizes, (B, L, 3), for an encoder that computes with them.
+
+    None for an encoder that does not (`uses_voxel_sizes` false), so a caller can hand the result
+    on without asking which kind it holds. miao reports them under `pixel_size`, per level and per
+    spatial axis in the dataset's `output_axes` order, which is the order the encoder's
+    `prepare_input` insists on. A batch without them is refused: computing with the configured
+    sizes instead would tell the model a voxel size the data does not have.
+    """
+    if not getattr(model, "uses_voxel_sizes", False):
+        return None
+    if not isinstance(batch, Mapping) or key not in batch:
+        keys = sorted(batch) if isinstance(batch, Mapping) else type(batch).__name__
+        raise KeyError(
+            f"{type(model).__name__} computes with each sample's voxel sizes, but the batch has "
+            f"no {key!r} key (got {keys}). miao's datasets report it. To use the model's "
+            "configured voxel_sizes for every sample instead, set `data_voxel_sizes = false` "
+            "on the model."
+        )
+    return cast(torch.Tensor, batch[key])
 
 
 def single_scale_volumes(model: nn.Module, batch: torch.Tensor, axes: str) -> torch.Tensor:

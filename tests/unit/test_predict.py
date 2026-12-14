@@ -1383,11 +1383,14 @@ def test_the_coarser_levels_around_a_tile_are_what_miao_reads_around_it(tmp_path
                         output_axes="lczyx", patch_size=[8, 8, 8])
     grid = VolumeGrid(config, "pair", [8, 8, 8])
     assert len(grid.context_levels) == 1 and grid.context_levels[0]["level"] == 2
+    assert grid.level_voxels == [[1.0] * 3, [4.0] * 3]
     handle, contexts = grid.image_handle(), grid.context_handles()
 
     sampler = VolumeDataset(config.model_copy(update={"sampling": "sequential", "overlap": 0}))
     for index in (0, 3, len(sampler) // 2, len(sampler) - 1):
         sample = sampler[index]
+        # What a tile's model is told is what training's was: miao's `pixel_size` for the sample.
+        assert sample["pixel_size"].tolist() == grid.level_voxels
         origin = tuple(int(round(v)) for v in sample["bbox"].numpy()[0, 0])
         mine = grid.read_levels(handle, contexts, origin)
         theirs = sample["img"].numpy()[:, 0]
@@ -1486,3 +1489,85 @@ def test_a_multi_scale_encoder_at_one_level_still_gets_its_level_axis():
     device = torch.device("cpu")
     one = predict_volume(_OneLevelScale(), _FakeGrid(), device)
     assert np.array_equal(one, predict_volume(_DenseAlgorithm(), _FakeGrid(), device))
+
+
+class _VoxelAware(_TwoLevels):
+    """A multi-scale encoder that computes with voxel sizes, as `MuViT2Encoder3D` declares it."""
+
+    uses_voxel_sizes = True
+
+
+class _ToldItsVoxels(_MultiScale):
+    encoder = _VoxelAware()
+
+    def __init__(self) -> None:
+        self.told: list[torch.Tensor] = []
+
+    def logits(self, volumes, voxel_sizes=None):
+        self.told.append(voxel_sizes)
+        return super().logits(volumes)
+
+
+class _AnisotropicGrid(_TwoLevelGrid):
+    level_voxels = [[20.0, 9.0, 8.0], [80.0, 36.0, 32.0]]     # z, y, x: the store's order
+
+
+def test_every_tile_comes_with_the_volumes_level_voxel_sizes():
+    from prediction.dense import predict_volume
+
+    device = torch.device("cpu")
+    algorithm = _ToldItsVoxels()
+    told = predict_volume(algorithm, _AnisotropicGrid(), device)
+    assert len(algorithm.told) == 2
+    for sizes in algorithm.told:
+        assert sizes.shape == (1, 2, 3) and sizes.dtype == torch.float32
+        assert sizes.tolist() == [_AnisotropicGrid.level_voxels]
+    # An encoder that does not compute with them is called as before, with the tile alone.
+    assert np.array_equal(told, predict_volume(_MultiScale(), _AnisotropicGrid(), device))
+
+
+def test_voxel_sizes_reach_the_model_in_the_order_it_was_trained_in():
+    from prediction.dense import tile_voxel_sizes
+    from prediction.grid import AxisOrder
+
+    algorithm = _ToldItsVoxels()
+    sizes = tile_voxel_sizes(
+        algorithm, _AnisotropicGrid(), AxisOrder("zyx", "xyz"), torch.device("cpu")
+    )
+    assert sizes.tolist() == [[[8.0, 9.0, 20.0], [32.0, 36.0, 80.0]]]
+    assert tile_voxel_sizes(
+        _MultiScale(), _AnisotropicGrid(), AxisOrder("zyx", "xyz"), torch.device("cpu")
+    ) is None
+    with pytest.raises(SystemExit, match="level_voxels"):
+        tile_voxel_sizes(algorithm, _TwoLevelGrid(), AxisOrder("zyx", "zyx"), torch.device("cpu"))
+
+
+def test_miao_reports_every_samples_voxel_sizes_through_the_deferred_collate(tmp_path):
+    """What `batch_voxel_sizes` reads: `pixel_size`, (B, L, 3), in the data config's unit and
+    `output_axes` order, also when the image is finished on the device (`defer_image_ops`)."""
+    from miao import collate_deferred, finish_images
+    from miao.config import MiaoConfig
+    from miao.dataset import VolumeDataset
+
+    _write_coarse_pair(tmp_path, 0.0)
+    volume = {"name": "pair", "path": str(tmp_path), "image_key": "raw", "format": "zarr2"}
+    fine = dict(volume, name="fine", resolutions=[[1.0] * 3, [4.0] * 3])
+    coarse = dict(volume, name="coarse", resolutions=[[2.0] * 3, [4.0] * 3])
+    for defer in (False, True):
+        config = MiaoConfig(
+            volumes=[fine, coarse], resolutions=[[1.0] * 3, [4.0] * 3], output_axes="lczyx",
+            patch_size=[8, 8, 8], samples_per_epoch=16, defer_image_ops=defer,
+        )
+        dataset = VolumeDataset(config)
+        samples = [dataset[index] for index in range(16)]
+        if defer:
+            batch = finish_images(collate_deferred(samples))
+        else:
+            batch = torch.utils.data.default_collate(samples)
+        assert batch["img"].shape == (16, 2, 1, 8, 8, 8)
+        assert batch["pixel_size"].shape == (16, 2, 3)
+        expected = {"fine": [[1.0] * 3, [4.0] * 3], "coarse": [[2.0] * 3, [4.0] * 3]}
+        names = batch["meta"]["volume"]
+        assert set(names) == set(expected)        # both volumes drawn, each with its own sizes
+        for name, sizes in zip(names, batch["pixel_size"].tolist(), strict=True):
+            assert sizes == expected[name]

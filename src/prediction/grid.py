@@ -228,6 +228,10 @@ class AxisOrder:
         """Model-order spatial axes (after `leading` others) -> the store's order."""
         return self._apply(array, self._to_storage, leading)
 
+    def values_to_model(self, values: Any) -> list[float]:
+        """A per-axis sequence in the store's order -> the same values in the model's order."""
+        return [float(values[axis]) for axis in self._to_model]
+
     def shape_to_storage(self, shape: Any) -> tuple[int, ...]:
         """A per-axis tuple in the model's order -> the same values in the store's order."""
         return tuple(int(shape[axis]) for axis in self._to_storage)
@@ -337,6 +341,9 @@ class VolumeGrid:
         self.steps_per_patch = int(steps_per_patch)
         self.cover_box = bool(cover_box)
         scales = info.scales
+        # Every level's voxel size as miao reports it to training (a sample's `pixel_size`), in
+        # storage order: what an encoder that computes with voxel sizes is told for each tile.
+        self.level_voxels = [[float(v) for v in level] for level in scales.resolutions]
         self.context_levels = tuple(
             {
                 "level": int(scales.chosen_levels[k]),

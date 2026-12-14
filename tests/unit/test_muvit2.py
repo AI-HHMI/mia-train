@@ -209,3 +209,78 @@ def test_kept_tokens_are_placed_by_their_own_coordinates():
     with torch.no_grad():
         tokens, _ = model.encode(volume, keep=keep)
     torch.testing.assert_close(tokens[0], tokens[1].flip(0), rtol=1e-5, atol=1e-6)
+
+
+# ---------------------------------------------------------------- each sample's own voxel sizes
+
+DOUBLED = [[2.0, 2.0, 2.0], [8.0, 8.0, 8.0]]
+
+
+def test_a_batch_told_the_configured_sizes_encodes_as_it_does_untold():
+    model, volumes = _model().eval(), _volumes()
+    told = model.voxel_sizes.expand(2, -1, -1)
+    with torch.no_grad():
+        torch.testing.assert_close(model(volumes, told), model(volumes), rtol=1e-5, atol=1e-6)
+
+
+def test_every_sample_is_encoded_with_its_own_voxel_sizes():
+    model, volumes = _model().eval(), _volumes()
+    sizes = torch.tensor([TWO_LEVELS, DOUBLED])
+    with torch.no_grad():
+        together = model(volumes, sizes)
+        for index in range(2):
+            alone = model(volumes[index : index + 1], sizes[index : index + 1])
+            torch.testing.assert_close(together[index : index + 1], alone, rtol=1e-5, atol=1e-6)
+        # The same voxels, told another voxel size, are another input.
+        assert not torch.allclose(together[1:], model(volumes[1:]), atol=1e-3)
+
+
+def test_the_positions_and_the_scale_embedding_both_follow_the_sample():
+    model, volumes = _model().eval(), _volumes()
+    sizes = torch.tensor([TWO_LEVELS, DOUBLED])
+    coords = model.patch_coords((16, 16, 16), sizes)
+    shared = model.patch_coords((16, 16, 16))
+    assert coords.shape == (2, 16, 3) and coords.dtype == torch.float64
+    torch.testing.assert_close(coords[0], shared)
+    torch.testing.assert_close(coords[1], 2 * shared)  # twice the voxel, twice the window
+    with torch.no_grad():
+        embedded, untold = model.embed(volumes, sizes), model.embed(volumes)
+    torch.testing.assert_close(embedded[0], untold[0])
+    assert not torch.allclose(embedded[1], untold[1], atol=1e-4)
+
+
+def test_kept_tokens_take_their_own_samples_positions():
+    model = _model()
+    coords = model.patch_coords((16, 16, 16), torch.tensor([TWO_LEVELS, DOUBLED]))
+    keep = torch.tensor([[0, 9], [9, 3]])
+    taken = model.take_coords(coords, keep)
+    assert taken.shape == (2, 2, 3)
+    for row in range(2):
+        for slot in range(2):
+            assert torch.equal(taken[row, slot], coords[row, keep[row, slot]])
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 3), (3, 2, 3), (2, 3), (2, 2, 2)])
+def test_voxel_sizes_of_another_shape_are_refused(shape):
+    model, volumes = _model(), _volumes()
+    with pytest.raises(ValueError, match="voxel_sizes must be"):
+        model(volumes, torch.ones(shape))
+
+
+def test_a_batchs_voxel_sizes_are_read_for_an_encoder_that_computes_with_them():
+    from models.base import batch_voxel_sizes
+
+    model, sizes = _model(), torch.tensor([TWO_LEVELS, DOUBLED])
+    assert model.uses_voxel_sizes
+    assert batch_voxel_sizes(model, {"img": 0, "pixel_size": sizes}) is sizes
+    assert batch_voxel_sizes(model, {"img": 0, "nm": sizes}, key="nm") is sizes
+    # Falling back on the configured sizes would tell the model a voxel size the data lacks.
+    with pytest.raises(KeyError, match="data_voxel_sizes"):
+        batch_voxel_sizes(model, {"img": 0})
+
+    fixed = MuViT2Encoder3D(
+        voxel_sizes=TWO_LEVELS, rotary_lambda_min=2.0, rotary_lambda_max=512.0,
+        embed_dim=64, depth=1, num_heads=2, data_voxel_sizes=False,
+    )
+    assert batch_voxel_sizes(fixed, {"img": 0, "pixel_size": sizes}) is None
+    assert batch_voxel_sizes(torch.nn.Linear(1, 1), {"img": 0}) is None

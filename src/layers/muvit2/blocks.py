@@ -91,5 +91,9 @@ class ContinuousScaleEmbedding(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(rank, dim), nn.SiLU(), nn.Linear(dim, dim))
 
     def forward(self, x: torch.Tensor, voxel_sizes: torch.Tensor) -> torch.Tensor:
-        """(B, L, N, D) tokens, (L, rank) voxel sizes -> (B, L, N, D)."""
-        return x + self.mlp(torch.log10(voxel_sizes) + 1)[None, :, None, :]
+        """(B, L, N, D) tokens, (L, rank) or (B, L, rank) voxel sizes -> (B, L, N, D).
+
+        (L, rank) is one set of sizes for the whole batch; (B, L, rank) is each sample's own.
+        """
+        embedding = self.mlp(torch.log10(voxel_sizes) + 1).unsqueeze(-2)  # (..., L, 1, D)
+        return x + (embedding if voxel_sizes.ndim == 3 else embedding[None])

@@ -28,7 +28,7 @@ from torch.utils.checkpoint import checkpoint
 
 from data.base import BaseDataset
 from layers.common.dense_heads import CONV
-from models.base import BaseModel
+from models.base import BaseModel, batch_voxel_sizes
 
 from .base import BaseAlgorithm
 from .dense.decoding import DenseDecoding
@@ -146,6 +146,7 @@ class SemanticSegmentation(DenseDecoding, BaseAlgorithm):
         dataset: BaseDataset | None = None,
         input_axes: str | None = None,
         input_key: str = "img",
+        pixel_size_key: str = "pixel_size",
         label_key: str = "label",
         num_classes: int = 64,
         decoder_hidden_dim: int = 128,
@@ -175,6 +176,7 @@ class SemanticSegmentation(DenseDecoding, BaseAlgorithm):
 
         self.input_axes = self._resolve_input_axes(input_axes, dataset)
         self.input_key = input_key
+        self.pixel_size_key = pixel_size_key
         self.label_key = label_key
         self.num_classes = num_classes
         self.ignore_index = ignore_index
@@ -317,15 +319,21 @@ class SemanticSegmentation(DenseDecoding, BaseAlgorithm):
 
     squash_convention = "softmax over classes"
 
-    def logits(self, volumes: torch.Tensor) -> torch.Tensor:
+    def logits(
+        self, volumes: torch.Tensor, voxel_sizes: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """(B, C, *spatial) input -> (B, num_classes, *spatial) class scores.
+
+        `voxel_sizes`, (B, L, 3), are the windows' level voxel sizes, for an encoder that computes
+        with them (`encoder.uses_voxel_sizes`); such an encoder falls back to its configured ones
+        when none are given.
 
         Public because evaluation drives the model through it directly -- tiled and orthoplane
         inference need scores for a window, not a loss. With `decode_chunks > 1` the head runs in
         the training step's slabs and the slabs are concatenated: the same scores, from tensors
         that stay under the same limits.
         """
-        tokens, grid = self._encode(volumes)
+        tokens, grid = self._encode(volumes, voxel_sizes)
         return self._decode_volume(tokens, grid, volumes.shape[-self.spatial_rank:], volumes)
 
     def _terms(self, scores: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -431,7 +439,9 @@ class SemanticSegmentation(DenseDecoding, BaseAlgorithm):
                 f"{tuple(volumes.shape)} it must be co-registered with"
             )
 
-        tokens, grid = self._encode(volumes)
+        tokens, grid = self._encode(
+            volumes, batch_voxel_sizes(self.encoder, batch, self.pixel_size_key)
+        )
         if self.decode_chunks == 1:
             if self.checkpoint_decoder:
                 scores = checkpoint(self._decode, tokens, grid, size, volumes, use_reentrant=False)

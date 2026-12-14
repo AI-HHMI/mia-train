@@ -55,9 +55,15 @@ SPATIAL_RANK = 3
 class MuViT2Encoder3D(BaseModel):
     """The muvit2 encoder over `len(voxel_sizes)` concentric levels, finest first.
 
-    `voxel_sizes` are the levels' voxel sizes in nanometres, per spatial axis in `spatial_axes`
-    order, and must be the resolutions the dataset delivers, in the same order -- the scale
-    embedding and the rotary coordinates are computed from them. `spatial_axes` is the order the
+    The scale embedding and the rotary coordinates are computed from the levels' voxel sizes, per
+    spatial axis in `spatial_axes` order and in the unit of the rotary wavelengths (nanometres for
+    the isoorg checkpoints). With `data_voxel_sizes` (the default) they are each sample's own, as
+    the dataset reports them (miao's `pixel_size`, which is in its data config's unit): every
+    method that reads a volume takes them as `voxel_sizes`, (B, L, 3), and an algorithm or a
+    predictor must hand them over (`models.base.batch_voxel_sizes`). The configured `voxel_sizes`
+    then say how many levels there are and stand in when a caller passes none. With
+    `data_voxel_sizes = false` the configured `voxel_sizes` are used for every sample, whatever
+    the dataset delivers. `spatial_axes` is the order the
     checkpoint was trained in (their stores are z, y, x): the patch projection and the per-axis
     rotary frequencies are not symmetric in the axes, so `prepare_input` refuses a batch laid out
     otherwise.
@@ -77,6 +83,7 @@ class MuViT2Encoder3D(BaseModel):
         num_heads: int = 12,
         ff_mult: int = 4,
         spatial_axes: str = "zyx",
+        data_voxel_sizes: bool = True,
     ) -> None:
         super().__init__()
         sizes = torch.tensor(
@@ -107,6 +114,8 @@ class MuViT2Encoder3D(BaseModel):
         self.spatial_axes = spatial_axes
         self.rotary_lambda_min = rotary_lambda_min
         self.rotary_lambda_max = rotary_lambda_max
+        #: Read by `models.base.batch_voxel_sizes`: whether a batch's own voxel sizes are wanted.
+        self.uses_voxel_sizes = bool(data_voxel_sizes)
         # Configuration, not weights: non-persistent, so checkpoints carry only what was learned.
         self.register_buffer("voxel_sizes", sizes, persistent=False)
 
@@ -155,14 +164,33 @@ class MuViT2Encoder3D(BaseModel):
             )
         return tuple(s // p for s, p in zip(spatial, self.patch_size, strict=True))
 
-    def patch_coords(self, spatial: Sequence[int]) -> torch.Tensor:
-        """Patch-centre positions in nanometres for concentric levels -> (L * patches, 3) float64.
+    def _sizes(self, voxel_sizes: torch.Tensor | None, batch: int | None = None) -> torch.Tensor:
+        """The voxel sizes to compute with: the configured (L, 3), or a batch's own (B, L, 3)."""
+        if voxel_sizes is None:
+            return self.voxel_sizes
+        expected = (self.num_levels, SPATIAL_RANK)
+        if voxel_sizes.ndim != 3 or tuple(voxel_sizes.shape[1:]) != expected or (
+            batch is not None and voxel_sizes.shape[0] != batch
+        ):
+            raise ValueError(
+                f"voxel_sizes must be (B, {self.num_levels}, {SPATIAL_RANK}): one size per sample, "
+                f"level and spatial axis in {self.spatial_axes!r} order, for a batch of "
+                f"{'any size' if batch is None else batch}; got {tuple(voxel_sizes.shape)}"
+            )
+        return voxel_sizes.to(self.voxel_sizes)
+
+    def patch_coords(
+        self, spatial: Sequence[int], voxel_sizes: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Patch-centre positions in nanometres for concentric levels -> (L * patches, 3) float64,
+        or (B, L * patches, 3) from a batch's own `voxel_sizes`, (B, L, 3).
 
         Their `get_patch_coords` on their default box: level l spans `voxel size x crop` about the
         origin and its patch grid is laid evenly over that span, patch centres at (i + 0.5) / n.
         """
-        device = self.voxel_sizes.device
-        extent = self.voxel_sizes.double() * torch.tensor(
+        sizes = self._sizes(voxel_sizes)
+        device = sizes.device
+        extent = sizes.double() * torch.tensor(
             list(spatial), dtype=torch.float64, device=device
         )
         grids = [
@@ -170,8 +198,8 @@ class MuViT2Encoder3D(BaseModel):
             for s, p in zip(spatial, self.patch_size, strict=True)
         ]
         fractions = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).reshape(1, -1, 3)
-        coords = extent[:, None, :] * (fractions - 0.5)  # (L, patches, 3)
-        return coords.reshape(-1, SPATIAL_RANK)
+        coords = extent[..., None, :] * (fractions - 0.5)  # (..., L, patches, 3)
+        return coords.flatten(-3, -2)
 
     def patchify(self, volumes: torch.Tensor) -> torch.Tensor:
         """(B, L, C, D, H, W) -> (B, L * patches, patch_volume): every level cut into its patches.
@@ -185,11 +213,11 @@ class MuViT2Encoder3D(BaseModel):
         x = volumes.reshape(batch, levels, channels, gd, pd, gh, ph, gw, pw)
         return x.permute(0, 1, 3, 5, 7, 4, 6, 8, 2).reshape(batch, levels * gd * gh * gw, -1)
 
-    def embed(self, volumes: torch.Tensor) -> torch.Tensor:
+    def embed(self, volumes: torch.Tensor, voxel_sizes: torch.Tensor | None = None) -> torch.Tensor:
         """(B, L, C, D, H, W) -> (B, L * patches, D): the shared patch projection, plus each level's
-        scale embedding."""
+        scale embedding, from the sample's own `voxel_sizes` (B, L, 3) when they are given."""
         x = self.patchify(volumes).unflatten(1, (volumes.shape[1], -1))
-        x = self.level_embed(self.patch_embed(x), self.voxel_sizes)
+        x = self.level_embed(self.patch_embed(x), self._sizes(voxel_sizes, volumes.shape[0]))
         return x.flatten(1, 2)
 
     def encode(
@@ -197,19 +225,23 @@ class MuViT2Encoder3D(BaseModel):
         volumes: torch.Tensor,
         layers: Sequence[int] = (),
         keep: torch.Tensor | None = None,
+        voxel_sizes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """(B, L, C, D, H, W) -> every level's final tokens (B, N, D), and the tokens after each
         block in `layers`.
+
+        `voxel_sizes`, (B, L, 3), are each sample's own level voxel sizes: the scale embedding and
+        the rotary positions are computed from them. Without them the configured ones are used.
 
         `keep`, (B, K) indices into the joint sequence, runs the blocks on those tokens alone, each
         at its own position: the visible patches of masked autoencoding. Their tokens come back in
         `keep`'s order.
         """
-        x = self.embed(volumes)
-        coords = self.patch_coords(volumes.shape[3:])
+        x = self.embed(volumes, voxel_sizes)
+        coords = self.patch_coords(volumes.shape[3:], voxel_sizes)
         if keep is not None:
             x = torch.gather(x, 1, keep.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
-            coords = coords[keep]
+            coords = self.take_coords(coords, keep)
         first = cast(TransformerRoPELayer, self.blocks[0])  # `nn.ModuleList` items are untyped
         rotary = first.attn.rope.prepare(coords)
         taken = []
@@ -219,27 +251,36 @@ class MuViT2Encoder3D(BaseModel):
                 taken.append(x)
         return x, taken
 
-    def patch_features(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
+    @staticmethod
+    def take_coords(coords: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+        """`patch_coords` at the (B, K) token indices `keep` -> (B, K, 3), shared or per sample."""
+        if coords.ndim == 2:
+            return coords[keep]
+        return torch.gather(coords, 1, keep.unsqueeze(-1).expand(-1, -1, coords.shape[-1]))
+
+    def patch_features(
+        self, x: torch.Tensor, voxel_sizes: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """The FINEST level's tokens and its patch grid; every level was attended over for them.
 
         As `MuViT3D.patch_features`: a dense head predicts into the volume it was given, and only
         the finest level is co-registered with it at its resolution.
         """
         grid = self._check(x)
-        tokens, _ = self.encode(x)
+        tokens, _ = self.encode(x, voxel_sizes=voxel_sizes)
         return tokens[:, : math.prod(grid)], grid
 
     def layer_patch_features(
-        self, x: torch.Tensor, layers: Sequence[int]
+        self, x: torch.Tensor, layers: Sequence[int], voxel_sizes: torch.Tensor | None = None
     ) -> tuple[list[torch.Tensor], tuple[int, ...]]:
         """The finest level's tokens after each block in `layers`: raw residual stream, no norm."""
         grid = self._check(x)
-        _, taken = self.encode(x, tuple(layers))
+        _, taken = self.encode(x, tuple(layers), voxel_sizes=voxel_sizes)
         return [tokens[:, : math.prod(grid)] for tokens in taken], grid
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, voxel_sizes: torch.Tensor | None = None) -> torch.Tensor:
         """Every level's final tokens, (B, L * patches, D)."""
-        return self.encode(x)[0]
+        return self.encode(x, voxel_sizes=voxel_sizes)[0]
 
     def extra_forward_methods(self) -> tuple[str, ...]:
         """`encode` is what the dense heads reach the weights through, not `forward`."""

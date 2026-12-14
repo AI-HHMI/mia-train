@@ -42,7 +42,11 @@ def _algorithm(levels: int = 2, **overrides: Any) -> MuViT2MAE:
 
 def _batch(levels: int = 2, size: int = 32, batch: int = 2) -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(1)
-    return {"img": torch.rand(batch, levels, 1, size, size, size, generator=generator)}
+    return {
+        "img": torch.rand(batch, levels, 1, size, size, size, generator=generator),
+        # As miao reports them, (B, L, 3): here the sizes the encoder is configured with.
+        "pixel_size": torch.tensor([[1.0] * 3, [4.0] * 3][:levels]).expand(batch, -1, -1).clone(),
+    }
 
 
 def _hidden_per_level(mask: torch.Tensor, levels: int = 2) -> torch.Tensor:
@@ -147,7 +151,7 @@ def test_only_hidden_patches_are_scored(monkeypatch):
     hidden = level_masks(GRID, 2, 2, 0.75, split="dirichlet")
     monkeypatch.setattr(muvit2_mae, "level_masks", lambda *args, **kwargs: hidden)
     monkeypatch.setattr(
-        algorithm, "_decode", lambda latent, keep, levels, coords: torch.zeros(2, 128, 512)
+        algorithm, "_decode", lambda *args: torch.zeros(2, 128, 512)
     )
     out = algorithm.training_step(batch)
 
@@ -170,9 +174,9 @@ def test_the_encoder_is_handed_the_visible_tokens_in_grid_order(monkeypatch):
     seen: dict[str, torch.Tensor] = {}
     encode = algorithm.encoder.encode
 
-    def recording(volumes, layers=(), keep=None):
+    def recording(volumes, layers=(), keep=None, **kwargs):
         seen["keep"] = keep
-        return encode(volumes, layers, keep)
+        return encode(volumes, layers, keep, **kwargs)
 
     monkeypatch.setattr(algorithm.encoder, "encode", recording)
     algorithm.training_step(_batch())
@@ -243,3 +247,70 @@ def test_takes_the_axis_order_from_the_dataset():
     assert _algorithm(input_axes=None, dataset=_AxesDataset()).input_axes == "lczyx"
     with pytest.raises(ValueError, match="contradicts"):
         _algorithm(input_axes="lcxyz", dataset=_AxesDataset())
+
+
+# ---------------------------------------------------------------- each sample's own voxel sizes
+
+
+def _two_scales() -> dict[str, torch.Tensor]:
+    """A batch whose second sample is read at twice the first's voxel sizes."""
+    batch = _batch()
+    batch["pixel_size"] = batch["pixel_size"] * torch.tensor([1.0, 2.0]).view(2, 1, 1)
+    return batch
+
+
+def test_the_batchs_voxel_sizes_reach_the_encoder_and_the_decoder(monkeypatch):
+    algorithm, batch = _algorithm(), _two_scales()
+    seen: dict[str, torch.Tensor] = {}
+    encode, scale = algorithm.encoder.encode, algorithm.mask_scale.forward
+    rotary = algorithm.decoder_blocks[0].attn.rope.prepare
+
+    def encoding(volumes, layers=(), keep=None, voxel_sizes=None):
+        seen["encoder"] = voxel_sizes
+        return encode(volumes, layers, keep, voxel_sizes)
+
+    def scaling(tokens, voxel_sizes):
+        seen["mask tokens"] = voxel_sizes
+        return scale(tokens, voxel_sizes)
+
+    def placing(coords):
+        seen["decoder positions"] = coords
+        return rotary(coords)
+
+    monkeypatch.setattr(algorithm.encoder, "encode", encoding)
+    monkeypatch.setattr(algorithm.mask_scale, "forward", scaling)
+    monkeypatch.setattr(algorithm.decoder_blocks[0].attn.rope, "prepare", placing)
+    out = algorithm.training_step(batch)
+    assert torch.isfinite(out["loss"])
+    for name in ("encoder", "mask tokens"):
+        torch.testing.assert_close(seen[name], batch["pixel_size"], msg=name)
+    positions = seen["decoder positions"]
+    assert positions.shape == (2, 128, 3)
+    torch.testing.assert_close(positions[1], 2 * positions[0])
+
+
+def test_a_step_with_per_sample_voxel_sizes_trains_and_compiles_as_one_graph():
+    algorithm, batch = _algorithm(), _two_scales()
+    out = algorithm.training_step(batch)
+    out["loss"].backward()
+    assert algorithm.encoder.level_embed.mlp[0].weight.grad.abs().sum() > 0
+    explanation = torch._dynamo.explain(algorithm.training_step)(batch)
+    assert explanation.graph_break_count == 0, explanation.break_reasons
+
+
+def test_a_batch_without_voxel_sizes_is_refused_unless_the_encoder_keeps_its_own():
+    batch = {"img": _batch()["img"]}
+    with pytest.raises(KeyError, match="pixel_size"):
+        _algorithm().training_step(batch)
+
+    torch.manual_seed(0)
+    fixed = MuViT2Encoder3D(
+        voxel_sizes=[[1.0] * 3, [4.0] * 3], rotary_lambda_min=2.0, rotary_lambda_max=512.0,
+        patch_size=8, in_chans=1, embed_dim=64, depth=2, num_heads=2, data_voxel_sizes=False,
+    )
+    algorithm = MuViT2MAE(
+        fixed, input_axes="lczyx", decoder_embed_dim=64, decoder_depth=1, decoder_num_heads=2
+    )
+    assert torch.isfinite(algorithm.training_step(batch)["loss"])
+    # ... and what the batch reports is then not read at all.
+    assert torch.isfinite(algorithm.training_step(_two_scales())["loss"])

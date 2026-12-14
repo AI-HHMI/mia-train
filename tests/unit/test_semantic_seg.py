@@ -574,6 +574,8 @@ def _multi_scale_batch() -> dict[str, torch.Tensor]:
     return {
         "img": torch.cat([batch["img"], torch.rand_like(batch["img"])], dim=1),
         "label": torch.cat([batch["label"], coarse], dim=1),
+        # As miao reports them, (B, L, 3): here the sizes the encoder is configured with.
+        "pixel_size": torch.tensor([[1.0] * 3, [4.0] * 3]).expand(len(batch["img"]), -1, -1),
     }
 
 
@@ -608,3 +610,27 @@ def test_multi_scale_logits_come_back_at_the_finest_levels_resolution():
         expected = whole.logits(volumes)
         assert expected.shape == (2, CLASSES, CROP, CROP, CROP)
         torch.testing.assert_close(split.logits(volumes), expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_a_multi_scale_step_computes_with_the_batchs_voxel_sizes():
+    batch = _multi_scale_batch()
+    reference = _multi_scale().training_step(batch)
+    finer = dict(batch, pixel_size=batch["pixel_size"] / 4)
+    assert _value(_multi_scale().training_step(finer)["loss"]) != _value(reference["loss"])
+    with pytest.raises(KeyError, match="pixel_size"):
+        _multi_scale().training_step({k: v for k, v in batch.items() if k != "pixel_size"})
+
+
+@pytest.mark.unit
+def test_multi_scale_logits_take_each_windows_voxel_sizes():
+    torch.manual_seed(2)
+    volumes = torch.rand(2, 2, 1, CROP, CROP, CROP)
+    model = _multi_scale().eval()
+    configured = model.encoder.voxel_sizes.expand(2, -1, -1)
+    with torch.no_grad():
+        untold = model.logits(volumes)
+        torch.testing.assert_close(model.logits(volumes, configured), untold, rtol=1e-5, atol=1e-6)
+        mixed = model.logits(volumes, configured * torch.tensor([1.0, 0.25]).view(2, 1, 1))
+    torch.testing.assert_close(mixed[0], untold[0], rtol=1e-5, atol=1e-6)
+    assert not torch.allclose(mixed[1], untold[1], atol=1e-4)

@@ -61,6 +61,28 @@ def overlapping(
     ]
 
 
+def tile_voxel_sizes(
+    algorithm: Any, grid: VolumeGrid, order: AxisOrder, device: torch.device
+) -> torch.Tensor | None:
+    """The volume's level voxel sizes for one tile, (1, L, 3) in the model's axis order.
+
+    What a training batch's `pixel_size` holds for a sample of this volume: miao's resolved
+    resolutions, level by level. None for an encoder that does not compute with voxel sizes
+    (`uses_voxel_sizes` false), which is then called as it always was.
+    """
+    if not getattr(algorithm.encoder, "uses_voxel_sizes", False):
+        return None
+    levels = getattr(grid, "level_voxels", None)
+    if levels is None:
+        raise SystemExit(
+            f"{type(algorithm.encoder).__name__} computes with each volume's voxel sizes, but "
+            f"{type(grid).__name__} reports none (`level_voxels`)"
+        )
+    return torch.tensor(
+        [[order.values_to_model(level) for level in levels]], dtype=torch.float32, device=device
+    )
+
+
 @torch.no_grad()
 def accumulate(
     algorithm: Any,
@@ -99,6 +121,7 @@ def accumulate(
     # kept for a multi-scale one, which consumes it even at one level.
     contexts = grid.context_handles() if grid.context_levels else None
     axes = "lc" + order.model
+    sizes = tile_voxel_sizes(algorithm, grid, order, device)
 
     tiles = overlapping(grid.tiles, grid.patch, low, shape)
     for index, (native, out) in enumerate(tiles):
@@ -110,7 +133,10 @@ def accumulate(
         batch = torch.from_numpy(tile[None, :, None]).to(device)
         volumes = algorithm.encoder.prepare_input(batch, axes)
         with torch.autocast(device.type, dtype=torch.bfloat16):
-            logits = algorithm.logits(volumes)
+            logits = (
+                algorithm.logits(volumes) if sizes is None
+                else algorithm.logits(volumes, sizes)
+            )
         stored = order.to_storage(algorithm.squash(logits.float())[0], leading=1)
         if remap is not None:
             stored = stored[remap]

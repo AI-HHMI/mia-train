@@ -27,7 +27,7 @@ from miao.labels import erode_labels
 from torch.utils.checkpoint import checkpoint
 
 from data.base import BaseDataset
-from models.base import BaseModel
+from models.base import BaseModel, batch_voxel_sizes
 
 from .affinity.lsd import (
     BACKGROUND_MODES,
@@ -438,8 +438,14 @@ class AffinitySegmentation(DenseDecoding, BaseAlgorithm):
     #: How `squash` should be described in an artifact, so a consumer need not guess.
     squash_convention = "sigmoid(0.2 * logit)"
 
-    def logits(self, volumes: torch.Tensor) -> torch.Tensor:
+    def logits(
+        self, volumes: torch.Tensor, voxel_sizes: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """(B, C, *spatial) input -> (B, n_offsets, *spatial) affinity logits.
+
+        `voxel_sizes`, (B, L, 3), are the windows' level voxel sizes, for an encoder that computes
+        with them (`encoder.uses_voxel_sizes`); such an encoder falls back to its configured ones
+        when none are given.
 
         Public for the same reason `semantic_seg.logits` is: prediction over a whole volume drives
         the model directly and needs scores for a window rather than a loss. Previously a caller had
@@ -449,7 +455,7 @@ class AffinitySegmentation(DenseDecoding, BaseAlgorithm):
         With `decode_chunks > 1` the head runs in `_step`'s slabs and the slabs are concatenated:
         the same logits, from tensors that stay under cuDNN's 2^31-element limit.
         """
-        tokens, grid = self._encode(volumes)
+        tokens, grid = self._encode(volumes, voxel_sizes)
         # The last SPATIAL_RANK axes are the spatial ones under both encoder layouts --
         # (B, C, D, H, W) from a single-scale encoder and (B, L, C, D, H, W) from a multi-scale
         # one -- so index from the end, exactly as `_step` does. The affinity block only: the
@@ -747,7 +753,9 @@ class AffinitySegmentation(DenseDecoding, BaseAlgorithm):
         self._check_margin(margin, lsd_halo)
 
         with torch.profiler.record_function("encoder"):
-            tokens, grid = self._encode(volumes)
+            tokens, grid = self._encode(
+                volumes, batch_voxel_sizes(self.encoder, batch, self.pixel_size_key)
+            )
 
         # Once, for the whole crop, before any slab: connectivity is a property of the volume, and
         # an object that leaves a slab and comes back is one object, not two. The same for the

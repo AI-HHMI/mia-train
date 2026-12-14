@@ -173,19 +173,24 @@ class DenseDecoding:
             )
 
     def _encode(
-        self, volumes: torch.Tensor
+        self, volumes: torch.Tensor, voxel_sizes: torch.Tensor | None = None
     ) -> tuple[torch.Tensor | list[torch.Tensor], tuple[int, ...]]:
         """What the head reads: the final layer's patch tokens, or the UNETR head's skip layers.
 
         One `(B, N, C)` tensor, or for `decoder = "unetr"` one per entry of `skip_layers`, deepest
         last, all on the same grid. For `decoder = "unet"`, the encoder's map at each stride,
         finest first, with the deepest map's grid.
+
+        `voxel_sizes` are each sample's level voxel sizes, (B, L, 3), for an encoder that computes
+        with them (`models.base.batch_voxel_sizes`); None for every other encoder, which is then
+        called as it always was.
         """
         if self.decoder_kind == "unet":
             return self.encoder.pyramid_features(volumes)
+        extra = {} if voxel_sizes is None else {"voxel_sizes": voxel_sizes}
         if self.skip_layers is not None:
-            return self.encoder.layer_patch_features(volumes, self.skip_layers)
-        return self.encoder.patch_features(volumes)
+            return self.encoder.layer_patch_features(volumes, self.skip_layers, **extra)
+        return self.encoder.patch_features(volumes, **extra)
 
     def _decode(
         self,

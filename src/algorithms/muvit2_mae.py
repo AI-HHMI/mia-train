@@ -39,6 +39,7 @@ import torch.nn as nn
 from data.base import BaseDataset
 from layers.muvit2.blocks import ContinuousScaleEmbedding, TransformerRoPELayer
 from layers.muvit2.rope import AxialRoPE
+from models.base import batch_voxel_sizes
 from models.muvit2 import SPATIAL_RANK, MuViT2Encoder3D
 
 from .base import BaseAlgorithm
@@ -118,6 +119,10 @@ class MuViT2MAE(BaseAlgorithm):
     The decoder lives here, not on the model, as in `mae`: it serves the pretraining objective only.
     Its blocks are the encoder's kind, positioned by the same physical coordinates through a rotary
     module of their own. The defaults are the Weigert lab's settings for their isoorg checkpoints.
+
+    The scale embeddings and the coordinates, the encoder's and the decoder's, are computed from
+    each sample's own level voxel sizes, read from the batch under `pixel_size_key` (miao's
+    `pixel_size`), unless the encoder is built with `data_voxel_sizes = false`.
     """
 
     def __init__(
@@ -126,6 +131,7 @@ class MuViT2MAE(BaseAlgorithm):
         dataset: BaseDataset | None = None,
         input_axes: str | None = None,
         input_key: str = "img",
+        pixel_size_key: str = "pixel_size",
         mask_ratio: float = 0.75,
         mask_granularity: int = 1,
         level_split: str = "dirichlet",
@@ -152,6 +158,7 @@ class MuViT2MAE(BaseAlgorithm):
 
         self.input_axes = self._resolve_input_axes(input_axes, dataset)
         self.input_key = input_key
+        self.pixel_size_key = pixel_size_key
         self.mask_ratio = mask_ratio
         self.mask_granularity = mask_granularity
         self.level_split = level_split
@@ -197,18 +204,25 @@ class MuViT2MAE(BaseAlgorithm):
         return resolved
 
     def _decode(
-        self, latent: torch.Tensor, keep: torch.Tensor, levels: int, coords: torch.Tensor
+        self,
+        latent: torch.Tensor,
+        keep: torch.Tensor,
+        levels: int,
+        coords: torch.Tensor,
+        voxel_sizes: torch.Tensor,
     ) -> torch.Tensor:
         """The encoded visible tokens -> a prediction for every patch, (B, L * n, patch_volume).
 
         Every position starts as its level's mask token, and the visible tokens are dropped back
         where they came from, so the sequence is in grid order and `coords` line up with it.
+        `voxel_sizes` are the ones the encoder computed with, (L, 3) or per sample (B, L, 3): they
+        give each level's mask tokens their scale embedding, and `coords` come from them.
         """
         visible = self.decoder_embed(latent)
         batch, width = visible.shape[0], visible.shape[-1]
-        per_level = coords.shape[0] // levels
+        per_level = coords.shape[-2] // levels
         x = self.mask_scale(
-            self.mask_token.expand(batch, levels, per_level, width), self.encoder.voxel_sizes
+            self.mask_token.expand(batch, levels, per_level, width), voxel_sizes
         ).flatten(1, 2)
         # Cast to the mask tokens' dtype: scatter refuses to mix two under autocast.
         x = x.scatter(1, keep.unsqueeze(-1).expand(-1, -1, width), visible.to(x.dtype))
@@ -220,6 +234,9 @@ class MuViT2MAE(BaseAlgorithm):
 
     def _loss(self, batch: Any) -> dict[str, torch.Tensor]:
         volumes = self.encoder.prepare_input(batch[self.input_key], self.input_axes)
+        # Each sample's own level voxel sizes, as the dataset reports them; None when the encoder
+        # is configured to use its own for every sample.
+        sizes = batch_voxel_sizes(self.encoder, batch, self.pixel_size_key)
         batch_size, levels = volumes.shape[:2]
         grid = tuple(
             s // p for s, p in zip(volumes.shape[3:], self.encoder.patch_size, strict=True)
@@ -238,9 +255,11 @@ class MuViT2MAE(BaseAlgorithm):
         # The visible tokens first, in grid order. The same indices place them in the decoder.
         keep = torch.argsort(hidden.to(torch.uint8), dim=1, stable=True)[:, :kept]
 
-        latent, _ = self.encoder.encode(volumes, keep=keep)
-        coords = self.encoder.patch_coords(volumes.shape[3:])
-        prediction = self._decode(latent, keep, levels, coords)
+        latent, _ = self.encoder.encode(volumes, keep=keep, voxel_sizes=sizes)
+        coords = self.encoder.patch_coords(volumes.shape[3:], sizes)
+        prediction = self._decode(
+            latent, keep, levels, coords, self.encoder._sizes(sizes, batch_size)
+        )
 
         target = self.encoder.patchify(volumes)
         if self.norm_pix_loss:
