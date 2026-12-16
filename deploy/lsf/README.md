@@ -205,6 +205,11 @@ bsub -P $PROJECT -q gpu_h100_parallel -app parallel-96 -gpu "num=8:mode=shared" 
 Set `NCCL_DEBUG=INFO` in the environment to confirm the transport; look for `NET/IB` (good) rather
 than `NET/Socket` (Ethernet fallback — check you are on one generation's queue).
 
+`blaunch` starts a fresh shell on every node, so a variable the job exports does not reach the
+training processes by itself. The launcher passes on `PYTHONPATH`, and
+`TORCHINDUCTOR_LAYOUT_OPTIMIZATION` and `TENSORSTORE_CURL_LOW_SPEED_TIME_SECONDS` when the job sets
+them. Its first lines in the job log name what it passed on.
+
 Keep launch logic in `deploy/lsf/` — `src/` must stay scheduler-agnostic (DESIGN.md §6); it learns
 the topology only from the environment `torchrun` sets.
 

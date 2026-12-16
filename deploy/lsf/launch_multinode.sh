@@ -42,11 +42,25 @@ NNODES=${#HOSTS[@]}
 MASTER=${HOSTS[0]}
 PORT=$((29400 + LSB_JOBID % 1000))
 
+# Two variables are passed on to the nodes when the job sets them (blaunch starts a fresh shell
+# there):
+#   TORCHINDUCTOR_LAYOUT_OPTIMIZATION        0 for a compiled model with large 3D convolutions
+#   TENSORSTORE_CURL_LOW_SPEED_TIME_SECONDS  seconds a bucket request may stall before a retry
+PASSED_ON=()
+PASSED_ON_EXPORTS=""
+for name in TORCHINDUCTOR_LAYOUT_OPTIMIZATION TENSORSTORE_CURL_LOW_SPEED_TIME_SECONDS; do
+  if [[ -n ${!name:-} ]]; then
+    PASSED_ON+=("$name=${!name}")
+    PASSED_ON_EXPORTS+="export $name='${!name}'"$'\n'
+  fi
+done
+
 echo "multi-node launch: $NNODES node(s) x $GPUS_PER_NODE GPU(s) = $((NNODES * GPUS_PER_NODE)) ranks"
 echo "  hosts      : ${HOSTS[*]}"
 echo "  rendezvous : $MASTER:$PORT (c10d, id $LSB_JOBID)"
 echo "  config     : $CONFIG"
 echo "  entrypoint : $ENTRYPOINT"
+echo "  passed on  : ${PASSED_ON[*]:-none of the optional variables}"
 
 # Threads are per *process*, and there is one process per GPU, so this is slots-per-GPU budget
 # rather than the node's core count -- see the hint sheet on layered threading.
@@ -62,7 +76,7 @@ export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
 export PYTHONPATH='${PYTHONPATH:-}'
-exec '$VENV/bin/torchrun' \
+${PASSED_ON_EXPORTS}exec '$VENV/bin/torchrun' \
   --nnodes=$NNODES --nproc_per_node=$GPUS_PER_NODE \
   --rdzv_backend=c10d --rdzv_id=$LSB_JOBID --rdzv_endpoint=$MASTER:$PORT \
   '$ENTRYPOINT' --config '$CONFIG' $*
