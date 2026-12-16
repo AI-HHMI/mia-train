@@ -295,7 +295,7 @@ class VolumeGrid:
                 f"{[v.name for v in config.volumes]}"
             ) from None
         self.volume = volume
-        self.context = create_context(cache_bytes=config.cache_bytes)
+        self.context = create_context(config.tensorstore_context)
 
         # One volume, so `_volumes[0]` is it. Taking the geometry from miao is deliberate: a
         # reimplementation would be a second transform chain to keep in step with the one that

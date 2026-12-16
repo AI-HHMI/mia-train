@@ -525,7 +525,8 @@ def _assert_reader_matches_miao(base: Any, volume: str) -> None:
     box_output = [box_storage[grid.axes.index(axis)] for axis in out_axes]
     dataset = VolumeDataset(base.model_copy(update={
         "volumes": [entry.model_copy(update={"bounding_box": box_output})],
-        "sampling": "sequential", "overlap": 0, "cache_bytes": 1 << 26,
+        "sampling": "sequential", "overlap": 0,
+        "tensorstore_context": {"cache_pool": {"total_bytes_limit": 1 << 26}},
     }))
     assert len(dataset) >= 1
 
