@@ -284,15 +284,36 @@ def test_mask_respects_its_ratio_bound_and_leaves_some_samples_whole(grid):
 
 
 @pytest.mark.unit
-def test_one_masked_view_is_masked_at_the_top_of_its_range():
-    """At one sample per rank the two global views give one masked view, and the reference masks it
-    at the upper edge of its one bin, the maximum ratio. `linspace(lo, hi, 1)` is `[lo]`, which
-    pinned iBOT at the 10% floor: at most 6 of these 64 patches."""
+def test_one_masked_view_draws_its_ratio_from_the_whole_range():
+    """At one crop per rank the two global views give one masked view, whose one bin is the whole
+    range. Taken at the bin's upper edge, as the reference takes it, that view was masked at the
+    maximum on every step; drawn inside the bin, its ratio covers the range."""
     torch.manual_seed(0)
-    masks = block_mask((4, 4, 4), batch=2, ratio=(0.1, 0.5), sample_probability=0.5)
-    fractions = masks.float().mean(dim=1)
-    assert (fractions > 0).sum() == 1
-    assert 0.25 < fractions.max() <= 0.5 + 1e-6
+    fractions = torch.stack([
+        block_mask((8, 8, 8), batch=2, ratio=(0.1, 0.5), sample_probability=0.5).float().mean(dim=1)
+        for _ in range(200)
+    ])
+    assert ((fractions > 0).sum(dim=1) == 1).all(), "one of the two views is masked, every time"
+    masked = fractions.max(dim=1).values
+    assert masked.max() <= 0.5 + 1e-6
+    assert masked.min() < 0.15 and masked.max() > 0.45, "light and heavy masks both occur"
+    assert 0.25 < masked.mean() < 0.35
+
+
+@pytest.mark.unit
+def test_each_masked_view_stays_inside_its_bin():
+    """Several masked views share the range in equal bins, as in the reference: view i draws its
+    ratio between edge i and edge i + 1, so one batch holds light and heavy masks alike."""
+    torch.manual_seed(0)
+    edges = torch.linspace(0.1, 0.5, 5)
+    fractions = torch.stack([
+        block_mask((8, 8, 8), batch=8, ratio=(0.1, 0.5), sample_probability=0.5).float().mean(dim=1)
+        for _ in range(50)
+    ])
+    assert (fractions[:, :4] <= edges[1:] + 1e-6).all(), "a bin's upper edge is a cap"
+    assert (fractions[:, 4:] == 0).all(), "half the batch is left unmasked"
+    means = fractions[:, :4].mean(dim=0)
+    assert (means[1:] > means[:-1]).all(), "the bins run from light to heavy"
 
 
 @pytest.mark.unit

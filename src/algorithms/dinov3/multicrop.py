@@ -225,13 +225,13 @@ def block_mask(
     if n_masked == 0:
         return masks.reshape(batch, total)
 
-    # A spread of ratios rather than one, so the model sees both light and heavy masking: the
-    # upper edges of `n_masked` equal bins, as the reference takes them. Not `linspace(lo, hi, n)`,
-    # which at one masked sample -- one sample per rank -- is `[lo]`, pinning every mask at the
-    # minimum ratio.
-    targets = torch.linspace(ratio[0], ratio[1], n_masked + 1)[1:]
+    # A spread of ratios rather than one, so the model sees both light and heavy masking: each
+    # masked view draws its ratio inside its own of `n_masked` equal bins. The reference takes the
+    # bins' upper edges, which at one masked view -- one crop per rank -- is always the maximum.
+    edges = torch.linspace(ratio[0], ratio[1], n_masked + 1)
     for sample in range(n_masked):
-        wanted = int(targets[sample].item() * total)
+        low, high = edges[sample].item(), edges[sample + 1].item()
+        wanted = int((low + (high - low) * torch.rand(1, generator=generator).item()) * total)
         filled = 0
         for _ in range(64):  # bounded: a block may fail to place among what is already masked
             if filled >= wanted:
