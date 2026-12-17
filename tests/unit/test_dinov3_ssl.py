@@ -148,6 +148,48 @@ def test_ignore_diagonal_drops_the_self_pairing():
     )
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(("n_student", "ignore_diagonal"), [(8, False), (3, True)])
+def test_dino_loss_is_the_mean_over_pairs_of_views(n_student, ignore_diagonal):
+    """The loss is computed from sums over the views, not pair by pair: it must still be the mean
+    cross-entropy over (student view, teacher view) pairs, a view's pair with itself left out on
+    request, also when the student has more views than the teacher."""
+    torch.manual_seed(0)
+    student = torch.randn(n_student, 4, PROTOTYPES)
+    teacher = torch.softmax(torch.randn(2, 4, PROTOTYPES), dim=-1)
+    loss = DINOLoss(PROTOTYPES)
+
+    log_probs = torch.log_softmax(student.double() / loss.student_temp, dim=-1)
+    pairs = [(s, t) for s in range(n_student) for t in range(2) if not (ignore_diagonal and s == t)]
+    expected = -sum((log_probs[s] * teacher[t].double()).sum() for s, t in pairs) / (4 * len(pairs))
+    assert loss(student, teacher, ignore_diagonal=ignore_diagonal).item() == pytest.approx(
+        expected.item(), abs=1e-5
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="needs a CUDA device"))],
+)
+@pytest.mark.parametrize("ignore_diagonal", [False, True])
+def test_dino_loss_keeps_float32_precision_under_autocast(device, ignore_diagonal):
+    """The trainer runs the step under bf16 autocast, where `torch.einsum` returns bf16 even for
+    float32 inputs. The loss came out rounded to 8 significant bits -- steps of 1/16 near
+    ln(65536) -- and a run logged 11.125 for both DINO terms on twelve steps in a row."""
+    torch.manual_seed(0)
+    student = torch.randn(2, 4, PROTOTYPES, device=device)
+    teacher = torch.softmax(torch.randn(2, 4, PROTOTYPES, device=device), dim=-1)
+    loss = DINOLoss(PROTOTYPES)
+
+    expected = loss(student, teacher, ignore_diagonal=ignore_diagonal)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        under_autocast = loss(student, teacher, ignore_diagonal=ignore_diagonal)
+    assert under_autocast.dtype == torch.float32
+    assert under_autocast.item() == pytest.approx(expected.item(), abs=1e-5)
+
+
 # ---------------------------------------------------------------- iBOT and KoLeo
 
 

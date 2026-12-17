@@ -98,20 +98,22 @@ class DINOLoss(nn.Module):
         output. Between the two global crops that pairing is the trivial one -- predicting a view
         from itself -- so the reference leaves it out of the global term.
         """
-        log_probs = F.log_softmax(student_logits.float() / self.student_temp, dim=-1)
-        n_student, batch, _ = log_probs.shape
-        n_teacher = teacher_probs.shape[0]
+        # Products and sums with autocast off, not `torch.einsum`: under bf16 autocast einsum runs
+        # in bf16 even on float32 inputs, which rounded this loss to steps of 1/16 near ln(65536).
+        # The sum over all pairs of views is the product of the views' sums.
+        with torch.autocast(student_logits.device.type, enabled=False):
+            log_probs = F.log_softmax(student_logits.float() / self.student_temp, dim=-1)
+            teacher_probs = teacher_probs.float()
+            n_student, batch, _ = log_probs.shape
+            n_teacher = teacher_probs.shape[0]
 
-        if not ignore_diagonal:
-            total = -torch.einsum("sbk,tbk->", log_probs, teacher_probs)
-            return total / (batch * n_student * n_teacher)
+            total = -(log_probs.sum(dim=0) * teacher_probs.sum(dim=0)).sum()
+            if not ignore_diagonal:
+                return total / (batch * n_student * n_teacher)
 
-        pairwise = -torch.einsum("sbk,tbk->st", log_probs, teacher_probs)
-        diagonal = min(n_student, n_teacher)
-        pairwise = torch.diagonal_scatter(
-            pairwise, torch.zeros(diagonal, device=pairwise.device, dtype=pairwise.dtype)
-        )
-        return pairwise.sum() / (batch * n_student * n_teacher - batch * diagonal)
+            diagonal = min(n_student, n_teacher)
+            same_view = -(log_probs[:diagonal] * teacher_probs[:diagonal]).sum()
+            return (total - same_view) / (batch * n_student * n_teacher - batch * diagonal)
 
 
 class IBOTPatchLoss(nn.Module):
