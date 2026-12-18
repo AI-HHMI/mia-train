@@ -54,7 +54,7 @@ import torch
 import zarr
 
 from .artifact import LEVEL, create_ome_artifact, default_chunks
-from .dense import accumulate, blend
+from .dense import accumulate, argmax_classes, blend
 from .grid import VolumeGrid
 
 Box = tuple[tuple[int, ...], tuple[int, ...]]
@@ -133,12 +133,15 @@ def predict_blocks(
     worker: int = 0,
     workers: int = 1,
     chunks: tuple[int, ...] | None = None,
+    argmax: bool = False,
 ) -> Path | None:
     """Predict worker `worker` of `workers`'s share of `grid`'s blocks into the artifact at `path`.
 
     `attrs` and `geometry` are what `write_ome_artifact` would be given for the whole-region
     prediction. Returns `path` once the artifact is complete -- this worker finished the last
-    block, or another already had -- and None while blocks remain.
+    block, or another already had -- and None while blocks remain. With `argmax`, each voxel's
+    top-ranked channel (`argmax_classes`) instead of every channel's blended value: exact per block
+    too, since a block's sums are the whole region's.
     """
     if not 0 <= worker < workers:
         raise SystemExit(f"--worker {worker} is not one of --workers {workers} (0-based)")
@@ -150,9 +153,11 @@ def predict_blocks(
     partial = path.with_name(path.name + ".partial")
     markers = path.with_name(path.name + ".blocks")
 
-    shape = (int(algorithm.prediction_channels), *grid.output_shape)
+    channels = int(algorithm.prediction_channels)
+    shape = tuple(grid.output_shape) if argmax else (channels, *grid.output_shape)
+    dtype = np.min_scalar_type(channels - 1) if argmax else np.float16
     chunks = default_chunks(shape) if chunks is None else tuple(chunks)
-    boxes = block_boxes(grid.output_shape, block, chunks[1:])
+    boxes = block_boxes(grid.output_shape, block, chunks[-len(grid.output_shape):])
     plan = {"fingerprint": fingerprint(attrs, geometry, shape, chunks, block),
             "block": list(block), "blocks": len(boxes)}
     markers.mkdir(parents=True, exist_ok=True)
@@ -172,7 +177,7 @@ def predict_blocks(
     # markers cannot be for a partial this worker makes.
     stale = sorted(p.name for p in markers.glob("[0-9]*.json"))
     made = _publish(partial, lambda where: create_ome_artifact(
-        where, shape, np.float16, chunks=chunks, attrs=attrs, name=path.name, **geometry))
+        where, shape, dtype, chunks=chunks, attrs=attrs, name=path.name, **geometry))
     if made and stale:
         # Markers without the partial they describe: completing now would leave those blocks'
         # chunks unwritten, i.e. zero, in an artifact that looks finished.
@@ -200,9 +205,9 @@ def predict_blocks(
             algorithm, grid, device, low, tuple(h - lo for lo, h in zip(low, high, strict=True)),
             handle=handle, progress=False,
         )
-        values = blend(total, weight)
+        values = argmax_classes(total) if argmax else blend(total, weight)
         del total, weight
-        level[(slice(None), *(slice(lo, h) for lo, h in zip(low, high, strict=True)))] = values
+        level[(..., *(slice(lo, h) for lo, h in zip(low, high, strict=True)))] = values
         del values
         seconds = time.perf_counter() - started
         _write_json(markers / f"{index}.json", {
