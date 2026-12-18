@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import algorithms.affinity_seg  # noqa: F401  (imported for its registration side effect)
 import algorithms.dinov3_ssl  # noqa: F401  (imported for its registration side effect)
+import algorithms.flow_matching  # noqa: F401  (imported for its registration side effect)
 import algorithms.mae  # noqa: F401  (imported for its registration side effect)
 import algorithms.muvit2_mae  # noqa: F401  (imported for its registration side effect)
 import algorithms.muvit_mae  # noqa: F401  (imported for its registration side effect)

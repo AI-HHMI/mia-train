@@ -1,0 +1,74 @@
+# Short GPU validation run for flow matching: real data, minutes long, then a few samples.
+#
+#   bsub -P <project> -q gpu_h100 -gpu "num=2" -n 24 -W 0:30 ... \
+#     torchrun --standalone --nproc_per_node=2 src/train.py --config configs/flow_matching_smoke.toml
+#   python src/sample.py <run_dir> --out <dir> --num-samples 4
+#
+# [parallelism] must multiply to the torchrun world size.
+
+experiment_name = "flow_matching_smoke"
+
+[model]
+name = "dinov3_vit3d"
+img_size = 64
+patch_size = 16           # 4^3 = 64 patch tokens
+in_chans = 1
+embed_dim = 384
+depth = 12
+num_heads = 6
+n_storage_tokens = 4
+layerscale_init = 1.0e-05
+mask_k_bias = true
+pos_embed_rope_dtype = "fp32"
+pos_embed_rope_type = "vanilla"
+attn_max_score = 1e5
+
+[algorithm]
+name = "flow_matching"
+noise_level_mean = 0.8
+noise_level_std = 0.8
+noise_scale = 1.0
+ema_decay = 0.99          # a short run: the default 0.9999 would leave the average where it began
+
+[data]
+name = "miao_volumes"
+output_axes = "lcxyz"
+patch_size = [64, 64, 64]
+resolutions = [[9, 9, 20]]   # the volume's own voxel size, which the samples are written with
+samples_per_epoch = 200
+defer_image_ops = true
+
+[[data.volumes]]
+name = "NISB base seed0"
+path = "/groups/miaai/miaai/lmd-v0.0.1/dev/nisb/base/train/seed0.zarr"
+image_key = "raw"
+format = "zarr3"
+normalize = true
+
+[val_data]
+name = "miao_volumes"
+output_axes = "lcxyz"
+patch_size = [64, 64, 64]
+resolutions = [[9, 9, 20]]
+samples_per_epoch = 8
+defer_image_ops = true
+
+[[val_data.volumes]]
+name = "NISB base seed0"
+path = "/groups/miaai/miaai/lmd-v0.0.1/dev/nisb/base/train/seed0.zarr"
+image_key = "raw"
+format = "zarr3"
+normalize = true
+
+[trainer]
+max_steps = 40
+batch_size = 1
+lr = 3.0e-4
+warmup_steps = 4
+precision = "bf16"
+log_every = 5
+val_every = 20
+checkpoint_every = 20
+
+[parallelism]
+dp_shard = 2

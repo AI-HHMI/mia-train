@@ -1126,7 +1126,7 @@ def test_a_strategy_with_neither_predictor_nor_dense_protocol_is_refused_up_fron
 
 @pytest.mark.unit
 def test_overrides_patch_the_resolved_record_and_refuse_what_the_run_never_had():
-    from predict import apply_overrides
+    from engine.rebuild import apply_overrides
 
     # Real registered names: the key check is against what the class accepts, so that a knob
     # added after a run was trained can still be set on that run's checkpoint.

@@ -76,12 +76,12 @@ for single-node, multi-node and resume recipes.
 | `muvit2_mae` | Masked autoencoding for `muvit2`, with one decoder over all levels. Hides single patches or blocks, shared between the levels at random or equally (`level_split`). |
 | `simmim` | Masked image modelling by mask-token substitution. Works with DINOv3 encoders, which MAE cannot use because they cannot consume a scattered token subset. |
 | `dinov3` | The DINOv3 self-supervised objective: teacher/student EMA, DINO + iBOT losses, Sinkhorn centring, KoLeo. Rank-agnostic. |
+| `flow_matching` | Flow matching on raw voxels (JiT-style): the encoder predicts the clean input from a noised copy, `src/sample.py` generates new inputs from a trained run. |
 | `affinity_seg` | Supervised instance segmentation by binary affinity prediction. With `lsd_sigma` set, the head also predicts local shape descriptors (MTLSD). |
 | `semantic_seg` | Supervised per-voxel classification (serves both 2D and 3D), with `affinity_seg`'s heads (`interpolate`, `linear`, `subpixel`, `unetr`, `unet`) and its slab decoding (`decode_chunks`). |
 | `promptable_seg` | Supervised promptable instance segmentation, Segment Anything-style, supporting point, box, mask, or class token prompts. |
 
-Adding a new component simply involves writing it and adding one line to `src/components.py`. The engine and the
-registries never change.
+Adding a new component simply involves writing it and adding one line to `src/components.py`. The engine and the registries do not change.
 
 ## The sister repo `mia-evals` for scoring models
 
@@ -130,6 +130,11 @@ model, a hand-drawn segmentation, *etc.* A metric that only runs inside a traini
   scheduling, and rank-based weight-decay exemption. Linear or cosine LR decay after warmup.
 - **Checkpointing:** Saves PyTorch distributed checkpoint (DCP), so a run can resume under a 
   different parallelism layout than it was saved with.
+- **Sampling:** a `flow_matching` run generates new inputs, written as one OME-Zarr each:
+
+  ```bash
+  python src/sample.py <run> --out samples/ --num-samples 16
+  ```
 
 ## Profiling a run
 
