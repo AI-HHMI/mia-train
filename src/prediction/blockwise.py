@@ -1,13 +1,19 @@
 """Dense prediction over a region too large for memory: in blocks, shared by many workers, to disk.
 
-`predict_volume` holds the whole region's float32 sums in memory -- (4C + 4) bytes a voxel, plus
-the float16 result, ~40 B/voxel at 6 channels -- which ends at a few tens of gigavoxels: LSD's
-zebrafinch benchmark region (478 GVox) would need ~19 TB. Here the same lattice is cut into blocks
-of output voxels, and each block runs every tile that meets it and keeps only its own voxels
-(`dense.accumulate`). A block's values are therefore *bit-identical* to the same voxels of the
-whole-region prediction: the same tiles, added in the same order, divided the same way. The price
-is compute -- a tile straddling a block face runs once for every block it meets, about
-prod(1 + stride / block) over the axes, 1.27x at 1536^3 blocks with a 256 patch.
+`predict_volume` holds the whole region's float32 sums on the GPU -- (4C + 4) bytes a voxel, 28 at
+6 channels and 304 at 75 classes -- and its result on the host. On an 80 GiB card that ends near
+two gigavoxels of affinities and 0.2 of class scores: LSD's zebrafinch benchmark region (478 GVox)
+would need ~13 TB. Here the same lattice is cut into blocks of output voxels, and each block runs
+every tile that meets it and keeps only its own voxels (`dense.accumulate`). A block's values are
+therefore *bit-identical* to the same voxels of the whole-region prediction: the same tiles, added
+in the same order, divided the same way. The price is compute -- a tile straddling a block face
+runs once for every block it meets, about prod(1 + stride / block) over the axes, 1.27x at 1536^3
+blocks with a 256 patch.
+
+**Labels instead of scores.** With `argmax`, a class-score model's blocks are written as the class
+each voxel ranks first (`dense.argmax_classes`): one byte a voxel where the scores take two per
+class. A voxel's argmax reads that voxel's sums alone, and a block's sums are the whole region's,
+so the labelling is exact per block too.
 
 **Many workers, no coordination.** Blocks are dealt round-robin -- worker k of n takes blocks k,
 k + n, ... -- and each is written straight into its own chunks of one artifact: a block spans whole
@@ -54,7 +60,7 @@ import torch
 import zarr
 
 from .artifact import LEVEL, create_ome_artifact, default_chunks
-from .dense import accumulate, blend
+from .dense import accumulate, argmax_classes, blend
 from .grid import VolumeGrid
 
 Box = tuple[tuple[int, ...], tuple[int, ...]]
@@ -133,12 +139,14 @@ def predict_blocks(
     worker: int = 0,
     workers: int = 1,
     chunks: tuple[int, ...] | None = None,
+    argmax: bool = False,
 ) -> Path | None:
     """Predict worker `worker` of `workers`'s share of `grid`'s blocks into the artifact at `path`.
 
     `attrs` and `geometry` are what `write_ome_artifact` would be given for the whole-region
     prediction. Returns `path` once the artifact is complete -- this worker finished the last
-    block, or another already had -- and None while blocks remain.
+    block, or another already had -- and None while blocks remain. With `argmax` the artifact is
+    the labelling `predict_volume(argmax=True)` returns, with no channel axis.
     """
     if not 0 <= worker < workers:
         raise SystemExit(f"--worker {worker} is not one of --workers {workers} (0-based)")
@@ -150,9 +158,11 @@ def predict_blocks(
     partial = path.with_name(path.name + ".partial")
     markers = path.with_name(path.name + ".blocks")
 
-    shape = (int(algorithm.prediction_channels), *grid.output_shape)
+    channels = int(algorithm.prediction_channels)
+    shape = tuple(grid.output_shape) if argmax else (channels, *grid.output_shape)
+    dtype = np.min_scalar_type(channels - 1) if argmax else np.float16
     chunks = default_chunks(shape) if chunks is None else tuple(chunks)
-    boxes = block_boxes(grid.output_shape, block, chunks[1:])
+    boxes = block_boxes(grid.output_shape, block, chunks[-len(grid.output_shape):])
     plan = {"fingerprint": fingerprint(attrs, geometry, shape, chunks, block),
             "block": list(block), "blocks": len(boxes)}
     markers.mkdir(parents=True, exist_ok=True)
@@ -172,7 +182,7 @@ def predict_blocks(
     # markers cannot be for a partial this worker makes.
     stale = sorted(p.name for p in markers.glob("[0-9]*.json"))
     made = _publish(partial, lambda where: create_ome_artifact(
-        where, shape, np.float16, chunks=chunks, attrs=attrs, name=path.name, **geometry))
+        where, shape, dtype, chunks=chunks, attrs=attrs, name=path.name, **geometry))
     if made and stale:
         # Markers without the partial they describe: completing now would leave those blocks'
         # chunks unwritten, i.e. zero, in an artifact that looks finished.
@@ -200,9 +210,10 @@ def predict_blocks(
             algorithm, grid, device, low, tuple(h - lo for lo, h in zip(low, high, strict=True)),
             handle=handle, progress=False,
         )
-        values = blend(total, weight)
+        values = argmax_classes(total) if argmax else blend(total, weight)
         del total, weight
-        level[(slice(None), *(slice(lo, h) for lo, h in zip(low, high, strict=True)))] = values
+        box = tuple(slice(lo, h) for lo, h in zip(low, high, strict=True))
+        level[box if argmax else (slice(None), *box)] = values
         del values
         seconds = time.perf_counter() - started
         _write_json(markers / f"{index}.json", {

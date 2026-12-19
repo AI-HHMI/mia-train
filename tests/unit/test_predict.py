@@ -14,6 +14,7 @@ plus the `VolumePredictor` dispatch in `prediction.dense` and the `--override` p
 
 from __future__ import annotations
 
+import itertools
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -894,7 +895,7 @@ def test_argmax_ranks_the_blended_scores_without_blending_them():
     algorithm, device, grid = _ClassScores(), torch.device("cpu"), _FakeGrid()
     total, weight, _ = accumulate(algorithm, grid, device, (0, 0, 0), grid.output_shape,
                                   progress=False)
-    expected = (total / weight).argmax(axis=0)
+    expected = (total.numpy() / weight.numpy()).argmax(axis=0)
 
     labels = predict_volume(algorithm, _FakeGrid(), device, argmax=True)
     assert labels.dtype == np.uint8 and labels.shape == grid.output_shape
@@ -918,11 +919,134 @@ def test_argmax_classes_matches_numpy_across_slabs_and_widens_past_256_classes()
 
     rng = np.random.default_rng(0)
     few = rng.random((3, 37, 2, 5), dtype=np.float32)       # slabs of 2 rows, the last of 1
-    assert argmax_classes(few).dtype == np.uint8
-    assert np.array_equal(argmax_classes(few), few.argmax(axis=0))
+    assert argmax_classes(torch.from_numpy(few)).dtype == np.uint8
+    assert np.array_equal(argmax_classes(torch.from_numpy(few)), few.argmax(axis=0))
     many = rng.random((300, 5, 2, 2), dtype=np.float32)
-    assert argmax_classes(many).dtype == np.uint16
-    assert np.array_equal(argmax_classes(many), many.argmax(axis=0))
+    assert argmax_classes(torch.from_numpy(many)).dtype == np.uint16
+    assert np.array_equal(argmax_classes(torch.from_numpy(many)), many.argmax(axis=0))
+
+
+class _LatticeGrid(_FakeGrid):
+    """Tiles half a window apart on every axis, so that a voxel sums up to eight of them."""
+
+    output_shape = (16, 12, 12)
+
+    def __init__(self, seed: int = 0) -> None:
+        generator = np.random.default_rng(seed)
+        starts = [range(0, extent - 8 + 1, 4) for extent in self.output_shape]
+        self._tiles = [((z, y, x), (z, y, x)) for z, y, x in itertools.product(*starts)]
+        self._reads = {origin: generator.random((8, 8, 8), dtype=np.float32)
+                       for origin, _ in self._tiles}
+
+
+def _host_sums(algorithm, grid, device, low, shape):
+    """`accumulate` as it was until 2026-12-19: every tile copied to the host and added there in
+    numpy. Each artifact made before then holds this arithmetic."""
+    from prediction.dense import overlapping
+
+    channels = int(algorithm.prediction_channels)
+    total = np.zeros((channels, *shape), dtype=np.float32)
+    weight = np.zeros((1, *shape), dtype=np.float32)
+    single = blend_weight(tuple(grid.patch))[None]
+    for native, out in overlapping(grid.tiles, grid.patch, low, shape):
+        batch = torch.from_numpy(grid.read_image(None, native)[None, None, None]).to(device)
+        volumes = algorithm.encoder.prepare_input(batch, "lczyx")
+        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+            logits = algorithm.logits(volumes)
+        stored = algorithm.squash(logits.float())[0].cpu().numpy()
+        inside = tuple(slice(max(o, lo) - o, min(o + p, lo + s) - o)
+                       for o, p, lo, s in zip(out, grid.patch, low, shape, strict=True))
+        window = tuple(slice(max(o, lo) - lo, min(o + p, lo + s) - lo)
+                       for o, p, lo, s in zip(out, grid.patch, low, shape, strict=True))
+        part = (slice(None), *inside)
+        total[(slice(None), *window)] += stored[part] * single[part]
+        weight[(slice(None), *window)] += single[part]
+    return total, weight
+
+
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs a CUDA device"))]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("strategy", [_DenseAlgorithm, _ClassScores])
+@pytest.mark.parametrize("low, shape", [((0, 0, 0), (16, 12, 12)), ((3, 2, 1), (9, 7, 10))])
+def test_sums_kept_on_the_device_are_the_hosts_bit_for_bit(device, strategy, low, shape):
+    """The sums moved from numpy on the host to the model's device, where the tiles are. The
+    numbers must not have moved with them: the sums, their float16 mean and the labelling they
+    imply, over the whole lattice and over a box that cuts through its tiles."""
+    from prediction.dense import accumulate, argmax_classes, blend
+
+    device, grid = torch.device(device), _LatticeGrid()
+    total, weight, tiles = accumulate(strategy(), grid, device, low, shape, progress=False)
+    host_total, host_weight = _host_sums(strategy(), grid, device, low, shape)
+
+    assert total.device.type == device.type and tiles == 12
+    assert np.array_equal(total.cpu().numpy().view(np.uint32), host_total.view(np.uint32))
+    assert np.array_equal(weight.cpu().numpy(), host_weight)
+    mean = (host_total / np.maximum(host_weight, 1e-8)).astype(np.float16)
+    assert np.array_equal(blend(total, weight).view(np.uint16), mean.view(np.uint16))
+    assert np.array_equal(argmax_classes(total), host_total.argmax(axis=0))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("device", DEVICES)
+def test_blend_and_argmax_round_and_break_ties_as_numpy_does(device):
+    """What a lattice of sigmoids never shows: a voxel no tile reached (weight 0), means beyond
+    float16's range and below its precision, and classes that tie."""
+    from prediction.dense import argmax_classes, blend
+
+    rng = np.random.default_rng(1)
+    size = (4, 33, 6, 5)
+    total = (rng.standard_normal(size) * 10.0 ** rng.integers(-9, 9, size)).astype(np.float32)
+    weight = rng.integers(0, 5, (1, *size[1:])).astype(np.float32)
+    with np.errstate(over="ignore"):
+        expected = (total / np.maximum(weight, 1e-8)).astype(np.float16)
+    assert (weight == 0).any() and np.isinf(expected).any() and (expected == 0).any()
+    blended = blend(torch.from_numpy(total).to(device), torch.from_numpy(weight).to(device))
+    assert np.array_equal(blended.view(np.uint16), expected.view(np.uint16))
+
+    ties = rng.integers(0, 3, (5, *size[1:])).astype(np.float32)
+    assert np.array_equal(argmax_classes(torch.from_numpy(ties).to(device)), ties.argmax(axis=0))
+
+
+@pytest.mark.unit
+def test_a_box_too_large_for_the_gpu_is_refused_with_the_way_out(monkeypatch):
+    """CUDA's own error names neither the sums that filled the card nor `--block`."""
+    from prediction.dense import predict_volume
+
+    class _Full(_DenseAlgorithm):
+        def logits(self, volumes):
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 128.00 GiB.")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(
+        name="NVIDIA A100-SXM4-80GB", total_memory=80 * 2**30))
+    with pytest.raises(SystemExit, match=r"A100-SXM4-80GB ran out of memory.*80 GiB.*--block N"):
+        predict_volume(_Full(), _FakeGrid(), torch.device("cpu"))
+
+
+@pytest.mark.unit
+def test_tiles_are_read_in_order_and_one_ahead():
+    """The next tile is read while the model runs the current one, and no tile beyond it."""
+    from prediction.dense import read_ahead
+
+    started: list[int] = []
+
+    def read(item):
+        started.append(item)
+        if item == 3:
+            raise OSError("unreadable")
+        return item * 10
+
+    reads = read_ahead(read, range(5))
+    assert next(reads) == 0 and 2 not in started
+    assert next(reads) == 10 and 3 not in started
+    assert next(reads) == 20
+    with pytest.raises(OSError, match="unreadable"):
+        next(reads)
+    assert started == [0, 1, 2, 3, 4]              # 4 was being read when 3 was found unreadable
+    assert list(read_ahead(read, [])) == []
 
 
 @pytest.mark.unit
@@ -937,7 +1061,6 @@ def test_argmax_is_refused_for_channels_that_are_not_classes():
 @pytest.mark.parametrize("flags, message", [
     (["--no-truth", "--truth-only"], "would write nothing"),
     (["--argmax", "--truth-only"], "makes none"),
-    (["--argmax", "--block", "64"], "whole-region path"),
 ])
 def test_output_flags_that_contradict_each_other_are_refused(tmp_path, monkeypatch, flags, message):
     import predict

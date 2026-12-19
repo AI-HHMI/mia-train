@@ -1,7 +1,7 @@
 """Run a trained checkpoint over a whole OME-NGFF volume and write the prediction as an artifact.
 
     python src/predict.py <run_dir> --data-config <miao.yaml> --out <dir> [--step N] [--volume <name>]
-    python src/predict.py ... --block 1536 [--worker K --workers N]     # a region too large for RAM
+    python src/predict.py ... --block 1536 [--worker K --workers N]     # too large for the GPU
     python src/predict.py ... --cover-box                             # tiles reach the box faces
     python src/predict.py ... --no-truth --argmax                     # class labels alone
 
@@ -45,11 +45,12 @@ was made on, so the two artifacts share a lattice by construction; a scorer that
 onto a prediction's grid itself would be a second transform chain with a second chance to be wrong.
 Every input to the chain is recorded in the artifact's attrs, so the result stays auditable.
 
-**`--block` is for regions that do not fit in memory.** The whole-region path holds ~40 bytes a
-voxel at 6 channels until it writes; `--block` cuts the same lattice into blocks written straight
-into the artifact, and `--worker`/`--workers` deal them out, one process per GPU -- an LSF job array
-of `--workers` elements, each passing its own index. The values are bit-identical to the
-whole-region path's, and the artifact appears only when its last block is done
+**`--block` is for regions whose sums do not fit on the GPU.** Without it a region is predicted in
+one piece, with every voxel's running totals kept in GPU memory, and the run stops, naming this
+flag, when they do not fit. `--block` cuts the same lattice into blocks written straight into the
+artifact, and `--worker`/`--workers` deal them out, one process per GPU -- an LSF job array of
+`--workers` elements, each passing its own index. The values are bit-identical to the whole-region
+path's, with `--argmax` as without, and the artifact appears only when its last block is done
 (`prediction.blockwise`). Dense outputs only, and no ground truth: the regions this is for are
 scored against skeletons, and a labelling that large would not fit in memory either.
 
@@ -308,7 +309,7 @@ def run_volume(
             attrs={"kind": predictor.kind, **predictor.attrs,
                    **shared_attrs(grid, run_dir, step, data_config)},
             geometry=geometry, block=block_shape(block, grid.rank),
-            worker=worker, workers=workers,
+            worker=worker, workers=workers, argmax=predictor.argmax,
         )
         return
 
@@ -379,8 +380,8 @@ def main() -> None:
     parser.add_argument("--block", type=str, default=None, metavar="N[,N,N]",
                         help="predict in blocks of N output voxels per axis (one number, or one "
                              "per axis in the volume's storage order), each written straight "
-                             "into the artifact, for a region that does not fit in memory; see "
-                             "prediction.blockwise. Dense outputs only; writes no ground truth")
+                             "into the artifact, for a region whose sums do not fit on the GPU; "
+                             "see prediction.blockwise. Dense outputs only; writes no ground truth")
     parser.add_argument("--worker", type=int, default=0,
                         help="with --block: which share of the blocks this process predicts, "
                              "0-based")
@@ -400,7 +401,8 @@ def main() -> None:
     parser.add_argument("--argmax", action="store_true",
                         help="for class scores: write the class each voxel ranks first, as a "
                              "class_labels labelling, instead of every class's score -- a fraction "
-                             "of the size, and of the memory, since no float16 copy is blended")
+                             "of the size, and of the memory, since no float16 copy is blended; "
+                             "with --block, each block's labelling")
     parser.add_argument("--allow-resolution-mismatch", action="store_true",
                         help="predict at a resolution the run did not train at, on purpose; "
                              "refused otherwise, since its objects then sit at another scale")
@@ -413,8 +415,6 @@ def main() -> None:
         raise SystemExit("--no-truth and --truth-only together would write nothing")
     if args.argmax and args.truth_only:
         raise SystemExit("--argmax ranks a prediction's class scores, and --truth-only makes none")
-    if args.argmax and args.block is not None:
-        raise SystemExit("--argmax needs the whole-region path; --block writes class scores")
 
     from miao.config import load_config
 
@@ -471,7 +471,7 @@ def main() -> None:
             predictor, device, args.patch, args.block, args.worker, args.workers,
             args.cover_box, write_truth=not args.no_truth,
         )
-        # One volume's blend buffers can be hundreds of GB; release them before the next.
+        # One volume's sums can fill the GPU; release them before the next.
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()

@@ -109,11 +109,12 @@ class _FlushGrid(_Grid):
                        for origin, _ in self._tiles}
 
 
-def _predict(tmp_path, block=BLOCK, worker=0, workers=1, attrs=ATTRS, algorithm=None, grid=None):
+def _predict(tmp_path, block=BLOCK, worker=0, workers=1, attrs=ATTRS, algorithm=None, grid=None,
+             chunks=CHUNKS, argmax=False):
     return predict_blocks(
         algorithm or _Algorithm(), grid or _Grid(), torch.device("cpu"), path=tmp_path / "v.zarr",
         attrs=attrs, geometry=GEOMETRY, block=block, worker=worker, workers=workers,
-        chunks=CHUNKS,
+        chunks=chunks, argmax=argmax,
     )
 
 
@@ -150,6 +151,52 @@ def test_a_flush_last_tile_leaves_no_seam_either(tmp_path, block):
     whole = predict_volume(_Algorithm(), _FlushGrid(), torch.device("cpu"))
     assert whole.shape[1:] == _FlushGrid.output_shape
     assert np.array_equal(_bits(zarr.open_array(str(path / "s0"), mode="r")[:]), _bits(whole))
+
+
+class _Classes(_Algorithm):
+    """Five class scores of the tile, so that the class ranked first changes from voxel to voxel."""
+
+    prediction_kind = "class_scores"
+    prediction_channels = 5
+    squash_convention = "softmax over classes"
+
+    def logits(self, volumes):
+        self.calls += 1
+        x = volumes[:, 0]
+        return torch.stack([torch.sin(7 * k * x + k) for k in range(5)], dim=1)
+
+    @staticmethod
+    def squash(logits):
+        return torch.softmax(logits, dim=1)
+
+
+LABEL_ATTRS = {"kind": "class_labels", "classes": 5, "background_id": 0, "step": 1}
+
+
+@pytest.mark.parametrize("block", [(4, 4, 4), (8, 12, 16), (12, 8, 4), (99, 99, 99)])
+def test_blocks_of_labels_are_the_whole_region_labelling(tmp_path, block):
+    """`--block --argmax`: each block is written as the argmax of its own sums, with no channel
+    axis. Those sums are the whole region's, so no voxel may differ, at a block face or off it."""
+    path = _predict(tmp_path, block, attrs=LABEL_ATTRS, algorithm=_Classes(), chunks=CHUNKS[1:],
+                    argmax=True)
+    group = zarr.open_group(str(path), mode="r")
+    blocked = group["s0"][:]
+    whole = predict_volume(_Classes(), _Grid(), torch.device("cpu"), argmax=True)
+    assert blocked.dtype == whole.dtype == np.uint8 and blocked.shape == _Grid.output_shape
+    assert np.array_equal(blocked, whole)
+    assert len(np.unique(blocked)) > 1, "a constant labelling would pass for the wrong reason"
+    axes = dict(group.attrs)["ome"]["multiscales"][0]["axes"]
+    assert [axis["name"] for axis in axes] == ["z", "y", "x"]
+
+
+def test_labels_are_not_written_into_a_partial_of_scores(tmp_path):
+    """One prediction's labels and its scores are two artifacts: a worker asked for the other must
+    be refused, not left to write a block of the wrong kind."""
+    _predict(tmp_path, worker=0, workers=2, attrs=LABEL_ATTRS, algorithm=_Classes(),
+             chunks=(5, 4, 4, 4))
+    with pytest.raises(SystemExit, match="different prediction"):
+        _predict(tmp_path, worker=1, workers=2, attrs=LABEL_ATTRS, algorithm=_Classes(),
+                 chunks=CHUNKS[1:], argmax=True)
 
 
 def test_workers_share_the_blocks_and_the_last_one_completes_the_artifact(tmp_path):

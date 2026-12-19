@@ -7,11 +7,15 @@ contract. `select_predictor` is the dispatch: a strategy's own predictor if it d
 this. `tests/unit/test_predict.py` pins the wrapper as byte-identical to the bare function.
 
 `accumulate` and `blend` are the path's two halves -- sum the weighted tiles over a box, divide --
-exposed so that `prediction.blockwise` runs the very same code one block at a time.
+exposed so that `prediction.blockwise` runs the very same code one block at a time. Both work on
+the model's device: a box's sums stay on the GPU, and only its float16 mean, or the labelling
+`argmax_classes` makes of it, crosses to the host.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -61,6 +65,35 @@ def overlapping(
     ]
 
 
+def read_ahead(read: Callable[[Any], Any], items: Sequence[Any]) -> Iterator[Any]:
+    """`read(item)` for each item in order, the next one read on a thread meanwhile.
+
+    A tile is then read during the forward pass of the tile before it; its read was 0.18 s of a
+    tile's 0.88 s with the sums on the GPU (2026-12-03). One thread and one read ahead: the reads
+    keep their order and at most two tiles are held.
+    """
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        ahead = None
+        for item in items:
+            done, ahead = ahead, reader.submit(read, item)
+            if done is not None:
+                yield done.result()
+        if ahead is not None:
+            yield ahead.result()
+
+
+def _box_does_not_fit(device: torch.device, channels: int, shape: tuple[int, ...]) -> SystemExit:
+    """What to say when the GPU runs out of memory under a box's sums."""
+    card = torch.cuda.get_device_properties(device)
+    need = (channels + 1) * 4 * int(np.prod(shape))
+    return SystemExit(
+        f"{card.name} ran out of memory on a box of {list(shape)} voxels: its sums take "
+        f"{need / 2**30:.0f} GiB ({channels} channels and a weight, 4 bytes each) of the card's "
+        f"{card.total_memory / 2**30:.0f} GiB, beside the forward pass. Predict the region in "
+        "blocks that fit, `predict.py --block N`, or in smaller blocks."
+    )
+
+
 @torch.no_grad()
 def accumulate(
     algorithm: Any,
@@ -71,20 +104,22 @@ def accumulate(
     *,
     handle: Any = None,
     progress: bool = True,
-) -> tuple[np.ndarray, np.ndarray, int]:
+) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Every tile's weighted prediction summed over the output box [low, low + shape).
 
-    Returns (weighted sum, weight sum, tiles run): float32, (channels, *shape) and (1, *shape).
-    Only the tiles that meet the box are run, in lattice order, and each adds only its part inside
-    the box. So every voxel receives the same tiles' values, added in the same order, as it does
-    when the box is the whole lattice: a box's sums equal that part of the whole region's sums bit
-    for bit, which is what lets `prediction.blockwise` cut a region into blocks.
+    Returns (weighted sum, weight sum, tiles run): float32 on `device`, (channels, *shape) and
+    (1, *shape). Only the tiles that meet the box are run, in lattice order, and each adds only
+    its part inside the box. So every voxel receives the same tiles' values, added in the same
+    order, as it does when the box is the whole lattice: a box's sums equal that part of the whole
+    region's sums bit for bit, which is what lets `prediction.blockwise` cut a region into blocks.
+
+    The sums are kept where the tiles are predicted, (channels + 1) * 4 bytes a voxel. Copying
+    each tile to the host and adding it there took most of a prediction's time: 18.8 s a tile at
+    75 classes against 0.9 s (2026-12-03). A box whose sums do not fit on the GPU is refused with
+    the way out, which is to cut the region into blocks (`predict.py --block`).
     """
     handle = grid.image_handle() if handle is None else handle
     channels = int(algorithm.prediction_channels)
-    total = np.zeros((channels, *shape), dtype=np.float32)
-    weight = np.zeros((1, *shape), dtype=np.float32)
-    single = blend_weight(tuple(grid.patch))[None]
     # Tiles reach the model in the axis order it was trained on, and its output returns to the
     # store's; an affinity channel is re-indexed with its axis. A no-op when the two orders agree.
     order = AxisOrder.of(grid, algorithm)
@@ -100,65 +135,79 @@ def accumulate(
     contexts = grid.context_handles() if grid.context_levels else None
     axes = "lc" + order.model
 
-    tiles = overlapping(grid.tiles, grid.patch, low, shape)
-    for index, (native, out) in enumerate(tiles):
+    def read(native: tuple[int, ...]) -> np.ndarray:
         levels = (
             grid.read_image(handle, native)[None] if contexts is None
             else grid.read_levels(handle, contexts, native)
         )
-        tile = np.ascontiguousarray(order.to_model(levels, leading=1))
-        batch = torch.from_numpy(tile[None, :, None]).to(device)
-        volumes = algorithm.encoder.prepare_input(batch, axes)
-        with torch.autocast(device.type, dtype=torch.bfloat16):
-            logits = algorithm.logits(volumes)
-        stored = order.to_storage(algorithm.squash(logits.float())[0], leading=1)
-        if remap is not None:
-            stored = stored[remap]
-        stored = stored.cpu().numpy()
+        return np.ascontiguousarray(order.to_model(levels, leading=1))
 
-        inside = tuple(
-            slice(max(o, lo) - o, min(o + p, lo + s) - o)
-            for o, p, lo, s in zip(out, grid.patch, low, shape, strict=True)
-        )
-        window = tuple(
-            slice(max(o, lo) - lo, min(o + p, lo + s) - lo)
-            for o, p, lo, s in zip(out, grid.patch, low, shape, strict=True)
-        )
-        part = (slice(None), *inside)
-        total[(slice(None), *window)] += stored[part] * single[part]
-        weight[(slice(None), *window)] += single[part]
-        if progress and ((index + 1) % 25 == 0 or index + 1 == len(tiles)):
-            print(f"  {index + 1}/{len(tiles)}", flush=True)
+    tiles = overlapping(grid.tiles, grid.patch, low, shape)
+    try:
+        total = torch.zeros((channels, *shape), dtype=torch.float32, device=device)
+        weight = torch.zeros((1, *shape), dtype=torch.float32, device=device)
+        single = torch.from_numpy(blend_weight(tuple(grid.patch))[None]).to(device)
+        reads = read_ahead(read, [native for native, _ in tiles])
+        for index, ((_, out), tile) in enumerate(zip(tiles, reads, strict=True)):
+            batch = torch.from_numpy(tile[None, :, None]).to(device)
+            volumes = algorithm.encoder.prepare_input(batch, axes)
+            with torch.autocast(device.type, dtype=torch.bfloat16):
+                logits = algorithm.logits(volumes)
+            stored = order.to_storage(algorithm.squash(logits.float())[0], leading=1)
+            if remap is not None:
+                stored = stored[remap]
+
+            inside = tuple(
+                slice(max(o, lo) - o, min(o + p, lo + s) - o)
+                for o, p, lo, s in zip(out, grid.patch, low, shape, strict=True)
+            )
+            window = tuple(
+                slice(max(o, lo) - lo, min(o + p, lo + s) - lo)
+                for o, p, lo, s in zip(out, grid.patch, low, shape, strict=True)
+            )
+            part = (slice(None), *inside)
+            # A product, then a sum, as numpy made them on the host: one fused multiply-add would
+            # round differently and move the last bit of every artifact.
+            total[(slice(None), *window)].add_(stored[part] * single[part])
+            weight[(slice(None), *window)].add_(single[part])
+            # Freed before the next forward pass, which would otherwise run beside this tile's.
+            del batch, volumes, logits, stored
+            if progress and ((index + 1) % 25 == 0 or index + 1 == len(tiles)):
+                print(f"  {index + 1}/{len(tiles)}", flush=True)
+    except torch.OutOfMemoryError as error:
+        raise _box_does_not_fit(device, channels, shape) from error
     return total, weight, len(tiles)
 
 
-def blend(total: np.ndarray, weight: np.ndarray) -> np.ndarray:
-    """The weighted mean of `accumulate`'s sums, as float16.
+def blend(total: torch.Tensor, weight: torch.Tensor) -> np.ndarray:
+    """The weighted mean of `accumulate`'s sums, as float16 on the host.
 
-    Divided a slab at a time. `(total / weight).astype(f16)` materialises a full float32 quotient
-    before downcasting, which at 7 gigavoxels over 6 channels is an extra 170 GB on top of the
-    accumulator. Slabbing costs nothing numerically and bounds the temporary at one slab.
+    Divided a slab at a time, on the sums' device. `(total / weight)` whole would be a second set
+    of sums beside the first; a slab bounds the float32 quotient and its float16 copy at a
+    sixteenth of that, and only the float16 values cross to the host.
     """
-    blended = np.empty(total.shape, dtype=np.float16)
+    blended = np.empty(tuple(total.shape), dtype=np.float16)
     slab = max(1, total.shape[1] // 16)
     for start in range(0, total.shape[1], slab):
         stop = start + slab
-        blended[:, start:stop] = total[:, start:stop] / np.maximum(weight[:, start:stop], 1e-8)
+        mean = total[:, start:stop] / weight[:, start:stop].clamp_min(1e-8)
+        blended[:, start:stop] = mean.to(torch.float16).cpu().numpy()
     return blended
 
 
-def argmax_classes(total: np.ndarray) -> np.ndarray:
+def argmax_classes(total: torch.Tensor) -> np.ndarray:
     """The channel each voxel's summed scores rank first, as the narrowest unsigned type.
 
     The argmax of `accumulate`'s weighted sums is that of their weighted mean -- a voxel's weight is
     one positive number shared by all its channels -- so the float16 mean `blend` would write is
-    never made, and its rounding cannot move a near-tie. Taken a slab at a time, as `blend` divides,
-    so argmax's int64 indices never span the whole region.
+    never made, and its rounding cannot move a near-tie. Taken a slab at a time on the sums' device,
+    as `blend` divides, so argmax's int64 indices never span the box and only they cross to the
+    host. Among equal scores the lowest channel wins, as numpy's argmax has it.
     """
-    labels = np.empty(total.shape[1:], dtype=np.min_scalar_type(total.shape[0] - 1))
+    labels = np.empty(tuple(total.shape[1:]), dtype=np.min_scalar_type(total.shape[0] - 1))
     slab = max(1, total.shape[1] // 16)
     for start in range(0, total.shape[1], slab):
-        labels[start:start + slab] = total[:, start:start + slab].argmax(axis=0)
+        labels[start:start + slab] = total[:, start:start + slab].argmax(dim=0).cpu().numpy()
     return labels
 
 

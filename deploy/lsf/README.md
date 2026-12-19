@@ -233,8 +233,8 @@ ranks, route its coordination the same way.
 
 ## Predicting a region too large for memory
 
-`src/predict.py` holds a region's whole prediction in RAM (~40 bytes a voxel at 6 channels) until
-it writes. For a larger region pass `--block`: the same tile lattice is cut into blocks of output
+`src/predict.py` predicts a region in one piece when it fits in GPU memory. When it does not, the
+run stops and tells the user to pass `--block`: the same tile lattice is cut into blocks of output
 voxels, each written straight into the artifact, and `--worker`/`--workers` share the blocks out,
 one job-array element per GPU (`$LSB_JOBINDEX` is 1-based):
 
@@ -258,10 +258,10 @@ bsub -P $PROJECT -q gpu_b300 -gpu "num=1" -n 12 -W 12:00 -w 'ended(predict)' -J 
   The finisher is not optional across nodes: NFS clients cache lookups for up to a minute, so when
   workers on two nodes finish together, the last one can miss the other's final marker and leave
   the artifact incomplete.
-- The values are bit-identical to the whole-region path's. The cost is compute: a tile straddling
-  a block face runs once for every block it meets, about prod(1 + stride / block), i.e. 1.27x at
-  `--block 1536` with a 256 patch. A block needs ~40 bytes a voxel of RAM at 6 channels, 145 GB
-  at 1536³, within one GPU's 12 slots. Blocks must be multiples of the artifact's 256-voxel chunks.
+- Choose the largest block that fits in GPU memory beside the model. Larger blocks repeat less
+  work: a tile that straddles a block face runs once for every block it meets.
+- The values are identical to predicting the region in one piece.
+- With `--argmax`, a class-score model's blocks are written as labels, one byte per voxel.
 - Keep every element on one queue: blocks predicted on two GPU generations are refused at
   completion, because the same model predicts slightly differently on each.
 - `--block` writes no ground truth.
