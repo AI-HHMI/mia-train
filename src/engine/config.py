@@ -169,12 +169,11 @@ class LoRAConfig:
 
 @dataclass(frozen=True)
 class AugmentConfig:
-    """Training-data augmentation. Empty by default, so a run augments only when it says so.
+    """One dataset's augmentation: `[augment]` for the training data, `[val_augment]` for the
+    validation data. Empty by default, so a dataset is augmented only when its section says so.
 
-    Applied to the training dataset alone -- the engine never wraps `[val_data]`. Validation has
-    to measure the model on the data as it is, and an augmented validation set silently changes
-    what every number in the run means, which is not something a config key should be able to do
-    by accident.
+    Nothing set in one section reaches the other's data: a run that trains on filtered crops sets
+    the same filter in `[val_augment]`.
 
     Defaults are off rather than the reference recipe's values: turning augmentation on is a
     decision about the experiment, and a run that inherited it from a default would be hard to
@@ -210,10 +209,13 @@ class AugmentConfig:
     elastic_prob: float = 0.0
     elastic_spacing: int = 64
     elastic_sigma: float = 4.0
+    # Gaussian low-pass filter (`data.augment.blur`), in voxels; 0 disables. Not drawn like the
+    # operations above: every image is filtered, on the device, before intensity and noise.
+    blur_sigma: float = 0.0
 
     def __post_init__(self) -> None:
         if self.rotate not in ROTATIONS:
-            raise ValueError(f"[augment].rotate must be one of {ROTATIONS}, got {self.rotate!r}")
+            raise ValueError(f"rotate must be one of {ROTATIONS}, got {self.rotate!r}")
 
     def enabled(self) -> bool:
         return bool(
@@ -223,6 +225,7 @@ class AugmentConfig:
             or self.intensity
             or self.noise_scale > 0.0
             or (self.elastic_prob > 0.0 and self.elastic_sigma > 0.0)
+            or self.blur_sigma > 0.0
         )
 
 

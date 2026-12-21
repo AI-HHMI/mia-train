@@ -26,6 +26,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from data.augment import gaussian_blur
+
 
 @dataclass(frozen=True)
 class AugmentationConfig:
@@ -128,42 +130,6 @@ def random_resized_crop(
     )
 
 
-def _gaussian_blur(volumes: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
-    """Separable Gaussian blur, one sigma per sample -> same shape.
-
-    Separable because an isotropic Gaussian factorises: `rank` one-dimensional convolutions cost
-    `rank * k` multiplies per voxel where the direct form costs `k ** rank`, which at rank 3 is
-    the difference between usable and not.
-    """
-    rank = volumes.ndim - 2
-    batch, channels = volumes.shape[0], volumes.shape[1]
-    radius = 4
-    offsets = torch.arange(-radius, radius + 1, device=volumes.device, dtype=torch.float32)
-
-    # (B, k), normalised per sample
-    kernel = torch.exp(-(offsets[None, :] ** 2) / (2 * sigma[:, None] ** 2))
-    kernel = kernel / kernel.sum(dim=1, keepdim=True)
-
-    conv = (F.conv1d, F.conv2d, F.conv3d)[rank - 1]
-    out = volumes
-    for axis in range(rank):
-        shape = [batch, 1] + [1] * rank
-        shape[2 + axis] = 2 * radius + 1
-        # One group per (sample, channel) so each sample keeps its own sigma in a single call.
-        weight = kernel.reshape(shape).repeat_interleave(channels, dim=0)
-        merged = out.reshape(1, batch * channels, *out.shape[2:])
-        # Reflect rather than zero at the border: zero padding pulls edge voxels toward the
-        # background and darkens the rim of every view, which is a systematic artefact the model
-        # would happily learn to key on. F.pad takes its axes last-first.
-        pad = [0] * (2 * rank)
-        pad[2 * (rank - 1 - axis)] = radius
-        pad[2 * (rank - 1 - axis) + 1] = radius
-        merged = F.pad(merged, pad, mode="reflect")
-        out = conv(merged, weight, groups=batch * channels)
-        out = out.reshape(batch, channels, *out.shape[2:])
-    return out
-
-
 def photometric(
     views: torch.Tensor,
     config: AugmentationConfig,
@@ -187,7 +153,7 @@ def photometric(
     if config.blur_prob > 0:
         low, high = config.blur_sigma
         sigma = draw(batch) * (high - low) + low
-        blurred = _gaussian_blur(views, sigma)
+        blurred = gaussian_blur(views, sigma, radius=4)
         views = torch.where((draw(batch) < config.blur_prob).view(per_sample), blurred, views)
 
     if config.noise_prob > 0 and config.noise_std > 0:

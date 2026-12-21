@@ -259,7 +259,8 @@ bsub -P $PROJECT -q gpu_b300 -gpu "num=1" -n 12 -W 12:00 -w 'ended(predict)' -J 
   workers on two nodes finish together, the last one can miss the other's final marker and leave
   the artifact incomplete.
 - Choose the largest block that fits in GPU memory beside the model. Larger blocks repeat less
-  work: a tile that straddles a block face runs once for every block it meets.
+  work: a tile that straddles a block face runs once for every block it meets. Blocks must be 
+  multiples of the artifact's 256-voxel chunks.
 - The values are identical to predicting the region in one piece.
 - With `--argmax`, a class-score model's blocks are written as labels, one byte per voxel.
 - Keep every element on one queue: blocks predicted on two GPU generations are refused at

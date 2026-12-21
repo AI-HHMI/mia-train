@@ -15,7 +15,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.utils.data import DataLoader, DistributedSampler
 
 from algorithms.base import BaseAlgorithm
-from data.augment import BatchPhotometric
+from data.augment import BatchPhotometric, DeviceAugmentation
 from data.base import BaseDataset
 from distributed.grad_norm import clip_grad_norm_
 from distributed.parallel_dims import ParallelDims
@@ -84,20 +84,23 @@ class Trainer:
         mesh: DeviceMesh | None = None,
         val_dataset: BaseDataset | None = None,
         device: torch.device | None = None,
-        photometric: BatchPhotometric | None = None,
+        photometric: BatchPhotometric | DeviceAugmentation | None = None,
+        val_photometric: BatchPhotometric | DeviceAugmentation | None = None,
     ) -> None:
         self.config = config
         self.dims = dims or ParallelDims()
         self.mesh = mesh
         self.output_dir = output_dir
         self.device = device or torch.device("cpu")
-        # The half of `[augment]` that runs here rather than in a dataloader worker -- see
-        # `data.augment.split_augmentation`. Held by the trainer rather than wrapped around the
-        # dataset because the point is to apply it *after* the batch reaches the device, and it is
-        # applied only in `train()`: `validate()` must measure the model on the data as it is, and
-        # keeping the call out of that loop makes it so structurally rather than by convention.
+        # The halves of `[augment]` and `[val_augment]` that run here rather than in a dataloader
+        # worker -- see `data.augment.split_augmentation`. Held by the trainer rather than wrapped
+        # around the datasets because the point is to apply them *after* the batch reaches the
+        # device. `train()` applies the first and `validate()` the second, never the other's.
         self.photometric = (
             photometric if photometric is not None and photometric.enabled() else None
+        )
+        self.val_photometric = (
+            val_photometric if val_photometric is not None and val_photometric.enabled() else None
         )
 
         # Tensor parallelism, then activation checkpointing, then sharding — in that order, and
@@ -563,6 +566,11 @@ class Trainer:
         batches = 0
         with torch.no_grad():
             for batch in self.val_loader:
+                assert self._finish_val is not None  # implied by val_loader
+                # Finished, then augmented, outside autocast, as a training batch is.
+                batch = self._finish_val(move_to_device(batch, self.device), self.device)
+                if self.val_photometric is not None:
+                    batch = self.val_photometric(batch)
                 with self._autocast():
                     # Deliberately the module, not `_forward`: `torch.compile` only wraps a
                     # module's `__call__`, and `OptimizedModule` proxies every other attribute
@@ -570,10 +578,7 @@ class Trainer:
                     # it directly says so, and leaves the all-gather that
                     # `register_fsdp_forward_method` installed as the only thing standing between
                     # a sharded parameter and this call.
-                    assert self._finish_val is not None  # implied by val_loader
-                    metrics = self.algorithm.validation_step(
-                        self._finish_val(move_to_device(batch, self.device), self.device)
-                    )
+                    metrics = self.algorithm.validation_step(batch)
                 for name, value in reduce_metrics(metrics).items():
                     totals[name] = totals.get(name, 0.0) + value
                 batches += 1

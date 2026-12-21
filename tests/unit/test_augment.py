@@ -361,6 +361,7 @@ def test_inplane_on_a_plane_is_refused_with_a_way_forward() -> None:
     ({"shift_slice_prob": -0.1}, "probability"),
     ({"shift_magnitude": -1}, "voxels"),
     ({"noise_scale": -1.0}, "noise_scale"),
+    ({"blur_sigma": -1.0}, "blur_sigma"),
     ({"image_keys": ()}, "image_keys is empty"),
 ])
 def test_rejects_nonsense_settings(kwargs, match) -> None:
@@ -377,7 +378,7 @@ def test_config_is_off_by_default() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("kwargs", [
     {"rotate": "inplane"}, {"drop_slice_prob": 0.05}, {"shift_slice_prob": 0.05},
-    {"intensity": True}, {"noise_scale": 0.5},
+    {"intensity": True}, {"noise_scale": 0.5}, {"blur_sigma": 1.0},
 ])
 def test_any_single_setting_enables_augmentation(kwargs) -> None:
     assert AugmentConfig(**kwargs).enabled()

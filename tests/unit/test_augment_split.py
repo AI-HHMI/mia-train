@@ -15,6 +15,8 @@ from data.augment import (
     APPLY_PROB,
     BatchPhotometric,
     VolumeAugmentation,
+    blur,
+    spatial_dims,
     split_augmentation,
 )
 
@@ -27,6 +29,7 @@ SETTINGS = dict(
     mul_intensity=0.1,
     add_intensity=0.1,
     noise_scale=0.5,
+    blur_sigma=1.0,
 )
 
 
@@ -51,6 +54,8 @@ def test_split_leaves_photometric_only_to_the_device_half():
     assert geometric.noise_scale == 0.0
     assert photometric.intensity is True
     assert photometric.noise_scale == 0.5
+    assert geometric.blur_sigma == 0.0
+    assert photometric.blur_sigma == 1.0
 
 
 @pytest.mark.unit
@@ -203,6 +208,94 @@ def test_device_half_matches_the_per_sample_implementation_in_distribution():
 
     assert abs(reference.mean() - candidate.mean()) < 0.05, (
         f"per-sample {reference.mean():.4f} vs batched {candidate.mean():.4f}"
+    )
+
+
+# ------------------------------------------------------------------ the blur
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("axes", ["lcxyz", "lxyzc", "lczyx", "lcxy"])
+def test_blur_is_a_gaussian_filter_along_the_spatial_axes(axes):
+    """Truncated at four sigma and mirrored at the faces, which is scipy's `gaussian_filter` with
+    `mode="mirror"`. Unequal extents and two channels, so a filter along the wrong axis shows."""
+    from scipy.ndimage import gaussian_filter
+
+    extents = {"l": 1, "c": 2, "x": 12, "y": 16, "z": 20}
+    torch.manual_seed(0)
+    image = torch.rand(tuple(extents[a] for a in axes))
+    out = blur(image, spatial_dims(axes), 1.0)
+
+    channels_first = [axes.index("l"), axes.index("c")] + [
+        i for i, a in enumerate(axes) if a in "xyz"
+    ]
+    planes = zip(out.permute(channels_first)[0], image.permute(channels_first)[0], strict=True)
+    for got, original in planes:
+        expected = gaussian_filter(original.numpy(), sigma=1.0, mode="mirror", truncate=4.0)
+        torch.testing.assert_close(got, torch.from_numpy(expected), atol=1e-5, rtol=0)
+
+
+@pytest.mark.unit
+def test_the_blur_reaches_every_sample():
+    """Unlike intensity and noise it is not gated by the coin: a filter that reached half the
+    samples would train on two kinds of data."""
+    torch.manual_seed(0)
+    batch = torch.rand(64, 1, 1, 8, 8, 8)
+    out = BatchPhotometric(blur_sigma=1.0, sample_axes="lcxyz")({"img": batch})["img"]
+
+    changed = (out - batch).abs().amax(dim=(1, 2, 3, 4, 5)) > 0
+    assert changed.all()
+
+
+@pytest.mark.unit
+def test_device_blur_matches_the_per_sample_implementation():
+    """The filter draws nothing, so each sample of a batch equals that sample filtered alone."""
+    torch.manual_seed(0)
+    batch = torch.rand(3, 1, 1, 8, 10, 12)
+    batched = BatchPhotometric(blur_sigma=1.0, sample_axes="lcxyz")({"img": batch})["img"]
+    per_sample = VolumeAugmentation(sample_axes="lcxyz", blur_sigma=1.0)
+
+    for index in range(3):
+        torch.testing.assert_close(batched[index], per_sample({"img": batch[index]})["img"])
+
+
+@pytest.mark.unit
+def test_the_blur_leaves_labels_alone():
+    torch.manual_seed(0)
+    labels = torch.randint(0, 5, (4, 1, 8, 8, 8))
+    out = BatchPhotometric(blur_sigma=1.0, sample_axes="lcxyz")(
+        {"img": torch.rand(4, 1, 1, 8, 8, 8), "label": labels}
+    )
+
+    assert torch.equal(out["label"], labels)
+
+
+@pytest.mark.unit
+def test_the_blur_needs_a_declared_layout():
+    """It filters along the spatial axes, so unlike intensity and noise it has to know them."""
+    with pytest.raises(ValueError, match="declares no sample_axes"):
+        BatchPhotometric(blur_sigma=1.0)
+    with pytest.raises(ValueError, match="declares no sample_axes"):
+        VolumeAugmentation(blur_sigma=1.0)
+
+
+@pytest.mark.unit
+def test_rejects_a_negative_blur_sigma():
+    with pytest.raises(ValueError, match="blur_sigma"):
+        BatchPhotometric(blur_sigma=-1.0, sample_axes="lcxyz")
+
+
+@pytest.mark.unit
+def test_on_device_the_blur_is_the_only_thing_a_blur_only_section_does():
+    """A deferring dataset gets the filter from the device pipeline, and nothing else with it."""
+    worker, device = split_augmentation(sample_axes="lcxyz", on_device=True, blur_sigma=1.0)
+    torch.manual_seed(0)
+    image = torch.rand(2, 1, 1, 8, 8, 8)
+
+    assert worker is None
+    assert device.enabled()
+    torch.testing.assert_close(
+        device({"img": image})["img"], blur(image, spatial_dims("lcxyz"), 1.0)
     )
 
 

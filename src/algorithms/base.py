@@ -42,10 +42,10 @@ class BaseAlgorithm(nn.Module, abc.ABC):
         connected-components pass over the label crop.
 
         The engine attaches the result to the training *and* validation datasets, which is what
-        separates this from `[augment]`: augmentation deliberately never touches validation,
-        because it changes what a validation number means. This is not augmentation -- it is part
-        of constructing the target, and train and validation must construct targets the same way
-        or their losses are not comparable.
+        separates this from augmentation: `[augment]` reaches the training data alone and
+        `[val_augment]` the validation data alone, because augmenting changes what a validation
+        number means. This is not augmentation -- it is part of constructing the target, and train
+        and validation must construct targets the same way or their losses are not comparable.
 
         Returning a callable is a promise that the algorithm no longer does this work itself, so a
         strategy must decide once, at construction, rather than per call.

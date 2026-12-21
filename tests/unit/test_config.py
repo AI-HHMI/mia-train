@@ -78,6 +78,36 @@ def test_val_data_is_optional(tmp_path):
 
 
 @pytest.mark.unit
+def test_augment_and_val_augment_are_separate_sections(tmp_path):
+    """Each reaches its own dataset, so a setting in one must not show up in the other."""
+    assert not load_run_config(_write(tmp_path, _MINIMAL)).val_augment.enabled()
+
+    body = (
+        _MINIMAL
+        + '\n[val_data]\nname = "my_val_dataset"\n'
+        + '\n[augment]\nrotate = "inplane"\nblur_sigma = 1.0\n'
+        + "\n[val_augment]\nblur_sigma = 2.0\n"
+    )
+    loaded = load_run_config(_write(tmp_path, body))
+    assert (loaded.augment.rotate, loaded.augment.blur_sigma) == ("inplane", 1.0)
+    assert (loaded.val_augment.rotate, loaded.val_augment.blur_sigma) == ("none", 2.0)
+
+
+@pytest.mark.unit
+def test_val_augment_without_val_data_is_rejected(tmp_path):
+    """It would apply to nothing, and the run would read as validated on filtered data."""
+    with pytest.raises(ValueError, match=r"no \[val_data\]"):
+        load_run_config(_write(tmp_path, _MINIMAL + "\n[val_augment]\nblur_sigma = 1.0\n"))
+
+
+@pytest.mark.unit
+def test_unknown_val_augment_key_names_its_section(tmp_path):
+    body = _MINIMAL + '\n[val_data]\nname = "v"\n\n[val_augment]\nblur = 1.0\n'
+    with pytest.raises(ValueError, match=r"\[val_augment\] has unknown key"):
+        load_run_config(_write(tmp_path, body))
+
+
+@pytest.mark.unit
 def test_missing_experiment_name_is_rejected(tmp_path):
     body = _MINIMAL.replace('experiment_name = "demo"', "")
     with pytest.raises(ValueError, match="experiment_name"):

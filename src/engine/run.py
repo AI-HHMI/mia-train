@@ -13,6 +13,7 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from algorithms.registry import AlgorithmRegistry
 from data.augment import BatchPhotometric, DeviceAugmentation, split_augmentation
+from data.base import BaseDataset
 from data.registry import DataRegistry
 from distributed.setup import destroy_distributed, device_type, init_distributed
 from models.registry import ModelRegistry
@@ -21,6 +22,7 @@ from utils.config import RunConfig, as_plain_dict, diff_resolved, load_run_confi
 from utils.pretrained import load_pretrained
 from utils.provenance import write_run_artifacts
 
+from .config import AugmentConfig
 from .lora import apply_lora
 from .trainer import Trainer
 
@@ -234,6 +236,35 @@ def prepare_model(config: RunConfig) -> Any:
     return model
 
 
+def _attach_augmentation(
+    dataset: BaseDataset, config: AugmentConfig, section: str
+) -> BatchPhotometric | DeviceAugmentation:
+    """Wire one augmentation section to its dataset; returns the half that runs on the device.
+
+    `split_augmentation` partitions the operations between the dataset's workers and the device,
+    so none applies twice. The axis order comes from the dataset, which already declares it.
+    """
+    if not config.enabled():
+        return BatchPhotometric()
+    on_device = dataset.augments_on_device()
+    worker, device = split_augmentation(
+        sample_axes=dataset.sample_axes, **dataclasses.asdict(config), on_device=on_device
+    )
+    if worker is not None:
+        dataset.attach_transform(worker)
+    print(f"[{section}] {config}", flush=True)
+    print(
+        f"[{section}] " + (
+            "the whole pipeline runs on the device: this dataset defers its images, so its "
+            "labels and image are only back on one grid after the transfer"
+            if on_device else
+            "blur/intensity/noise run on the device, not in the workers"
+        ),
+        flush=True,
+    )
+    return device
+
+
 def build_trainer(
     config: RunConfig,
     output_dir: Path,
@@ -253,45 +284,16 @@ def build_trainer(
     # data-parallel rank for what must differ between ranks.
     torch.manual_seed(config.trainer.seed)
     train_dataset = DataRegistry.build(config.data.name, **config.data.kwargs)
-    device_augment: BatchPhotometric | DeviceAugmentation = BatchPhotometric()
-    if config.augment.enabled():
-        # The training set only. `val_data` is deliberately never wrapped: validation has to
-        # measure the model on the data as it is, and there is no config key that can change that.
-        # `sample_axes` comes from the dataset rather than from `[augment]`: the rotation needs to
-        # know which axis serial sectioning ran along, and the dataset already declares its layout.
-        # A second setting could only ever disagree with it.
-        # Mapped field by field rather than splatted: `[augment]` is this repo's TOML surface and
-        # says "slice", while miao's functions say "sections". Naming one after the other would
-        # either break the configs already written against these keys or bend miao's vocabulary to
-        # a caller's. `output_axes` comes from the dataset, since the rotation needs to know which
-        # axis serial sectioning ran along and a second setting could only disagree with it.
-        # Split rather than one transform, because the two halves belong in different places: the
-        # geometric operations move image and labels together and must run per sample while the
-        # labels are still beside the image, while intensity and noise are image-only, elementwise
-        # and per sample only in their *draws* -- and cost a worker 165 ms of CPU per 256^3 volume
-        # there against 0.19 ms batched on the device. `split_augmentation` partitions them from
-        # one config so neither can apply twice.
-        on_device = train_dataset.augments_on_device()
-        geometric, device_augment = split_augmentation(
-            sample_axes=train_dataset.sample_axes,
-            **dataclasses.asdict(config.augment),
-            on_device=on_device,
-        )
-        if geometric is not None:
-            train_dataset.attach_transform(geometric)
-        print(f"[augment] training data: {config.augment}", flush=True)
-        print(
-            "[augment] " + (
-                "the whole pipeline runs on the training device: this dataset defers its images, "
-                "so its labels and image are only back on one grid after the transfer"
-                if on_device else
-                "intensity/noise run on the training device, not in the workers"
-            ),
-            flush=True,
-        )
+    device_augment = _attach_augmentation(train_dataset, config.augment, "augment")
     val_dataset = (
         DataRegistry.build(config.val_data.name, **config.val_data.kwargs)
         if config.val_data is not None
+        else None
+    )
+    # Validation's own section: nothing set in `[augment]` reaches `[val_data]`.
+    val_device_augment = (
+        _attach_augmentation(val_dataset, config.val_augment, "val_augment")
+        if val_dataset is not None
         else None
     )
     # The algorithm adopts `[data]`'s layout when it is built and reads validation batches in it
@@ -327,7 +329,7 @@ def build_trainer(
     # After the algorithm exists, because only it knows what it needs, and before the Trainer
     # builds its dataloaders, because `attach_transform` refuses a dataset already materialised.
     #
-    # Both datasets, unlike `[augment]` above. This is target construction rather than
+    # Both datasets, unlike an augmentation section. This is target construction rather than
     # augmentation: a validation loss computed against targets built a different way from the
     # training ones is not comparable to them, and the difference would show up as a mysterious
     # train/val gap rather than as an error.
@@ -350,6 +352,7 @@ def build_trainer(
         val_dataset=val_dataset,
         device=device,
         photometric=device_augment,
+        val_photometric=val_device_augment,
     )
 
 

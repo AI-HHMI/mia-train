@@ -25,6 +25,7 @@ experiment_name = "my_run"
 [val_data]     # optional: same shape as [data]
 [trainer]      # steps, local batch size, lr, schedule, precision, checkpointing cadence
 [augment]      # optional: training-data augmentation (never applied to [val_data])
+[val_augment]  # optional: the same settings for [val_data] (never applied to [data])
 [parallelism]  # dp_replicate, dp_shard, tp; must multiply to the torchrun world size
 ```
 
@@ -121,9 +122,9 @@ model, a hand-drawn segmentation, *etc.* A metric that only runs inside a traini
   datasets (unlike `[augment]`), since this builds targets rather than perturbing inputs. It is
   for work that depends only on one sample and would otherwise sit between the batch arriving and
   the loss. `affinity_seg` uses it for the connected-components pass over its label crop.
-- **Augmentation:** `[augment]` adds volumetric EM augmentations: dropped and shifted sections,
-  intensity jitter, noise, to the training data. Applied to the training dataset only; the engine
-  never wraps `[val_data]`, so no setting can silently change what a validation number means.
+- **Augmentations:** `[augment]` applies volumetric EM augmentations to the training data: 
+  geometric augmentations such as rotations and flips, dropped and shifted sections, intensity jitter,
+  noise, blur, *etc.* `[val_augment]` takes the same settings for `[val_data]`.
 - **Pretrained weights:** `[init]` loads a released or earlier-run checkpoint, reports what was
   copied, inflated, skipped or unused, and refuses silently-wrong loads.
 - **Optimizer:** AdamW with layerwise LR decay, a separate patch-embedding multiplier, weight-decay

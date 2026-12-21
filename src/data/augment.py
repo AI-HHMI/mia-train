@@ -42,6 +42,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 # Axis characters that name a spatial dimension. Everything else in a layout string -- `l` for
 # scale level, `c` for channel -- is carried along untouched by every operation here.
@@ -279,6 +280,58 @@ def additive_noise(image: torch.Tensor, scale: float) -> torch.Tensor:
     return image + torch.randn_like(image) * deviation
 
 
+def gaussian_blur(volumes: torch.Tensor, sigma: torch.Tensor, radius: int) -> torch.Tensor:
+    """Separable Gaussian blur of (B, C, *spatial) volumes, one sigma per sample -> same shape.
+
+    Separable because an isotropic Gaussian factorises: `rank` one-dimensional convolutions cost
+    `rank * k` multiplies per voxel where the direct form costs `k ** rank`, which at rank 3 is
+    the difference between usable and not. The kernel stops `radius` voxels from its centre.
+    """
+    rank = volumes.ndim - 2
+    batch, channels = volumes.shape[0], volumes.shape[1]
+    offsets = torch.arange(-radius, radius + 1, device=volumes.device, dtype=torch.float32)
+
+    # (B, k), normalized per sample
+    kernel = torch.exp(-(offsets[None, :] ** 2) / (2 * sigma[:, None] ** 2))
+    kernel = kernel / kernel.sum(dim=1, keepdim=True)
+
+    conv = (F.conv1d, F.conv2d, F.conv3d)[rank - 1]
+    out = volumes
+    for axis in range(rank):
+        shape = [batch, 1] + [1] * rank
+        shape[2 + axis] = 2 * radius + 1
+        # One group per (sample, channel) so each sample keeps its own sigma in a single call.
+        weight = kernel.reshape(shape).repeat_interleave(channels, dim=0)
+        merged = out.reshape(1, batch * channels, *out.shape[2:])
+        # Reflect rather than zero at the border: zero padding pulls edge voxels toward the
+        # background and darkens the rim of every volume, which is a systematic artefact the model
+        # would happily learn to key on. F.pad takes its axes last-first.
+        pad = [0] * (2 * rank)
+        pad[2 * (rank - 1 - axis)] = radius
+        pad[2 * (rank - 1 - axis) + 1] = radius
+        merged = F.pad(merged, pad, mode="reflect")
+        out = conv(merged, weight, groups=batch * channels)
+        out = out.reshape(batch, channels, *out.shape[2:])
+    return out
+
+
+def blur(image: torch.Tensor, dims: Sequence[int], sigma: float) -> torch.Tensor:
+    """Low-pass filter an image: a Gaussian `sigma` voxels wide along each spatial axis.
+
+    The kernel stops at four sigma, as in `scipy.ndimage.gaussian_filter(truncate=4.0)`. Within
+    that distance of a face the filter reads the image mirrored at the face (scipy's "mirror"),
+    since what lay past it is not in the sample.
+    """
+    absolute = _resolve(image, dims)
+    trailing = list(range(-len(absolute), 0))
+    moved = image.movedim(absolute, trailing)
+    # Every other axis (batch, level, channel) holds volumes that are filtered separately.
+    volumes = moved.reshape(-1, 1, *moved.shape[-len(absolute):])
+    widths = torch.full((volumes.shape[0],), sigma, device=image.device)
+    blurred = gaussian_blur(volumes, widths, radius=int(4.0 * sigma + 0.5))
+    return blurred.reshape(moved.shape).movedim(trailing, absolute)
+
+
 class VolumeAugmentation:
     """One sample in, one augmented sample out, applying the operations above in a fixed order.
 
@@ -292,6 +345,9 @@ class VolumeAugmentation:
     elastic warp is geometric and comes after the rotation: with probability `elastic_prob` a
     sample is warped by offsets of `elastic_sigma` voxels on control points `elastic_spacing`
     voxels apart (`elastic`).
+
+    `blur_sigma` is the one setting that is not drawn: every image is low-pass filtered (`blur`),
+    after the section drops and before intensity and noise.
 
     A label may be larger than the image by a margin on each side (miao's `label_margin`).
     Rotations and flips act about each tensor's own centre, which keeps a centred margin
@@ -316,6 +372,7 @@ class VolumeAugmentation:
         elastic_prob: float = 0.0,
         elastic_spacing: int = 64,
         elastic_sigma: float = 4.0,
+        blur_sigma: float = 0.0,
     ) -> None:
         if rotate not in ROTATIONS:
             raise ValueError(f"rotate must be one of {ROTATIONS}, got {rotate!r}")
@@ -334,6 +391,8 @@ class VolumeAugmentation:
             raise ValueError(f"elastic_spacing must be >= 1 voxel, got {elastic_spacing}")
         if elastic_sigma < 0.0:
             raise ValueError(f"elastic_sigma must be >= 0 voxels, got {elastic_sigma}")
+        if blur_sigma < 0.0:
+            raise ValueError(f"blur_sigma must be >= 0 voxels, got {blur_sigma}")
         if not image_keys:
             raise ValueError("image_keys is empty, so no augmentation could ever apply")
 
@@ -341,13 +400,14 @@ class VolumeAugmentation:
             rotate != "none"
             or (shift_slice_prob > 0 and shift_magnitude > 0)
             or (elastic_prob > 0 and elastic_sigma > 0)
+            or blur_sigma > 0
         )
         if needs_axes and sample_axes is None:
             raise ValueError(
-                "rotation, section shifting and elastic warping move the spatial axes, so they "
-                "need the dataset's axis order to know where those axes are, but this dataset "
-                "declares no sample_axes. Use a dataset that declares its layout, or configure "
-                "only the photometric operations (intensity, noise), which do not depend on it."
+                "rotation, section shifting, elastic warping and blurring act along the spatial "
+                "axes, so they need the dataset's axis order to know where those axes are, but "
+                "this dataset declares no sample_axes. Use a dataset that declares its layout, or "
+                "configure only intensity and noise, which do not depend on it."
             )
         if rotate == "inplane" and sample_axes is not None:
             if SECTION_AXIS not in sample_axes:
@@ -371,6 +431,7 @@ class VolumeAugmentation:
         self.elastic_prob = elastic_prob
         self.elastic_spacing = elastic_spacing
         self.elastic_sigma = elastic_sigma
+        self.blur_sigma = blur_sigma
 
     def _dims_for(self, key: str) -> tuple[int, ...]:
         """Where the spatial axes sit in the tensor under `key`.
@@ -497,6 +558,10 @@ class VolumeAugmentation:
             for key in images:
                 sample[key] = drop_sections(sample[key], self._dims_for(key), self.drop_slice_prob)
 
+        if self.blur_sigma > 0:
+            for key in images:
+                sample[key] = blur(sample[key], self._dims_for(key), self.blur_sigma)
+
         if self.intensity and self._coin():
             for key in images:
                 sample[key] = intensity_jitter(sample[key], self.mul_intensity, self.add_intensity)
@@ -509,9 +574,11 @@ class VolumeAugmentation:
 
 
 class BatchPhotometric:
-    """`intensity_jitter` and `additive_noise` for a batch that is already on the training device.
+    """`blur`, `intensity_jitter` and `additive_noise` for a batch that is already on the device.
 
-    The same two operations `VolumeAugmentation` applies per sample, moved off the dataloader's
+    The blur is a fixed filter, so it reaches every sample, before the two drawn operations.
+
+    Those two are what `VolumeAugmentation` applies per sample, moved off the dataloader's
     workers because that is where they were costing the run. On a 256^3 volume they take 165 ms of
     a worker's single core -- `additive_noise` alone draws 16.7M Gaussians -- against 0.19 ms per
     sample batched here, and they were what made the input pipeline's tail: median wait 0.8 ms but
@@ -544,9 +611,18 @@ class BatchPhotometric:
         add_intensity: float = 0.1,
         noise_scale: float = 0.0,
         image_keys: tuple[str, ...] = ("img",),
+        blur_sigma: float = 0.0,
+        sample_axes: str | None = None,
     ) -> None:
         if noise_scale < 0.0:
             raise ValueError(f"noise_scale must be >= 0, got {noise_scale}")
+        if blur_sigma < 0.0:
+            raise ValueError(f"blur_sigma must be >= 0 voxels, got {blur_sigma}")
+        if blur_sigma > 0 and sample_axes is None:
+            raise ValueError(
+                "blur_sigma filters along the spatial axes, so it needs the dataset's axis order "
+                "to know where those axes are, but this dataset declares no sample_axes"
+            )
         if not image_keys:
             raise ValueError("image_keys is empty, so no augmentation could ever apply")
         self.intensity = intensity
@@ -554,10 +630,12 @@ class BatchPhotometric:
         self.add_intensity = add_intensity
         self.noise_scale = noise_scale
         self.image_keys = tuple(image_keys)
+        self.blur_sigma = blur_sigma
+        self.sample_axes = sample_axes
 
     def enabled(self) -> bool:
-        """Whether either operation would do anything, so the engine can skip the call entirely."""
-        return self.intensity or self.noise_scale > 0.0
+        """Whether any operation would do anything, so the engine can skip the call entirely."""
+        return self.intensity or self.noise_scale > 0.0 or self.blur_sigma > 0.0
 
     def __call__(self, batch: dict[str, Any]) -> dict[str, Any]:
         if not self.enabled():
@@ -590,6 +668,11 @@ class BatchPhotometric:
             """
             return torch.where(torch.rand(per_sample, **kwargs) < APPLY_PROB, chosen, skipped)
 
+        if self.blur_sigma > 0:
+            assert self.sample_axes is not None  # guarded in __init__
+            # The batch axis leads, so the sample's own offsets from the end still hold.
+            image = blur(image, spatial_dims(self.sample_axes), self.blur_sigma)
+
         if self.intensity:
             scale = gate(draw(1.0 - self.mul_intensity, 1.0 + self.mul_intensity), 1.0)
             offset = gate(draw(-self.add_intensity, self.add_intensity), 0.0)
@@ -616,16 +699,17 @@ def split_augmentation(
     elastic_prob: float = 0.0,
     elastic_spacing: int = 64,
     elastic_sigma: float = 4.0,
+    blur_sigma: float = 0.0,
     on_device: bool = False,
 ) -> tuple[VolumeAugmentation | None, BatchPhotometric | DeviceAugmentation]:
-    """One `[augment]` section as the two callables its operations belong on.
+    """One `[augment]` or `[val_augment]` section as the two callables its operations belong on.
 
     A factory rather than two constructions at the call site, because the two halves have to
     partition the operations rather than merely divide them: photometric applied in both places
     would augment twice, with no error and no symptom beyond a run that trains slightly worse than
-    an identical config elsewhere. Here the worker's half is built with `intensity=False` and
-    `noise_scale=0.0` in the same expression that hands those settings to the device's half, so
-    the two cannot drift apart.
+    an identical config elsewhere. Here the worker's half is built with `intensity=False`,
+    `noise_scale=0.0` and `blur_sigma=0.0` in the same expression that hands those settings to the
+    device's half, so the two cannot drift apart.
 
     The split falls on a seam that already existed: `VolumeAugmentation.__call__` runs the
     geometric operations first because they move image and labels together and must keep them
@@ -645,12 +729,15 @@ def split_augmentation(
         elastic_prob=elastic_prob,
         elastic_spacing=elastic_spacing,
         elastic_sigma=elastic_sigma,
+        blur_sigma=0.0,
     )
     photometric = BatchPhotometric(
         intensity=intensity,
         mul_intensity=mul_intensity,
         add_intensity=add_intensity,
         noise_scale=noise_scale,
+        blur_sigma=blur_sigma,
+        sample_axes=sample_axes,
     )
     if not on_device:
         return geometric, photometric
@@ -670,6 +757,7 @@ def split_augmentation(
         elastic_prob=elastic_prob,
         elastic_spacing=elastic_spacing,
         elastic_sigma=elastic_sigma,
+        blur_sigma=0.0,
     )
     return None, DeviceAugmentation(full, photometric)
 

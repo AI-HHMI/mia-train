@@ -75,7 +75,7 @@ class BaseDataset(abc.ABC):
         materialised would otherwise keep handing out untransformed samples.
 
         Transforms compose rather than replace, because two unrelated callers attach them: the
-        engine attaches augmentation to the training set, and an algorithm attaches per-sample
+        engine attaches a dataset's augmentation, and an algorithm attaches per-sample
         preprocessing it needs done in the workers. Replacing would mean whichever ran second
         silently discarded the other, and the symptom -- a run that trains without the
         augmentation its config asked for -- is invisible in every metric.
@@ -144,7 +144,7 @@ class BaseDataset(abc.ABC):
         return None
 
     def augments_on_device(self) -> bool:
-        """Whether `[augment]` has to wait until the batch reaches the device.
+        """Whether this dataset's augmentation has to wait until the batch reaches the device.
 
         True for a dataset that hands its workers' output back unfinished. Geometric augmentation
         moves an image and its labels together, so it can only run once the two are on a common

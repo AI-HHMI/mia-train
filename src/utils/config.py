@@ -13,7 +13,7 @@ _COMPONENT_SECTIONS = ("model", "algorithm", "data")
 # Every top-level key `load_run_config` reads; anything else in a config is a mistake.
 _TOP_LEVEL = frozenset(
     {"experiment_name", *_COMPONENT_SECTIONS, "trainer", "parallelism", "val_data", "init",
-     "augment", "lora"}
+     "augment", "val_augment", "lora"}
 )
 
 
@@ -38,6 +38,7 @@ class RunConfig:
     val_data: ComponentConfig | None = None
     init: InitConfig = field(default_factory=InitConfig)
     augment: AugmentConfig = field(default_factory=AugmentConfig)
+    val_augment: AugmentConfig = field(default_factory=AugmentConfig)
     lora: LoRAConfig = field(default_factory=LoRAConfig)
 
     def __post_init__(self) -> None:
@@ -61,7 +62,14 @@ class RunConfig:
 
         `[lora]` and `[trainer].freeze_encoder` are mutually exclusive too. The adapters live
         inside the model, so the freeze holds them at zero and only the head trains.
+
+        `[val_augment]` needs a `[val_data]` to apply to.
         """
+        if self.val_augment.enabled() and self.val_data is None:
+            raise ValueError(
+                "[val_augment] is set but the config has no [val_data], so it would apply to "
+                "nothing. Add [val_data], or drop the section."
+            )
         if self.lora.enabled() and self.trainer.freeze_encoder:
             raise ValueError(
                 "[lora] and [trainer].freeze_encoder cannot both be set. freeze_encoder holds "
@@ -132,6 +140,9 @@ def load_run_config(path: Path) -> RunConfig:
         init=_dataclass_from_section(InitConfig, dict(raw.get("init", {})), "init"),
         augment=_dataclass_from_section(
             AugmentConfig, dict(raw.get("augment", {})), "augment"
+        ),
+        val_augment=_dataclass_from_section(
+            AugmentConfig, dict(raw.get("val_augment", {})), "val_augment"
         ),
         lora=_dataclass_from_section(LoRAConfig, dict(raw.get("lora", {})), "lora"),
     )

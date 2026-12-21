@@ -301,11 +301,11 @@ def test_photometric_leaves_shape_and_finiteness_alone(rank):
 def test_blur_preserves_the_mean():
     """A normalised kernel with reflected borders must not shift overall intensity; zero padding
     would darken every edge, a systematic artefact the model could key on."""
-    from algorithms.dinov3.multicrop import _gaussian_blur
+    from data.augment import gaussian_blur
 
     torch.manual_seed(0)
     views = torch.rand(4, 1, 16, 16, 16)
-    blurred = _gaussian_blur(views, torch.full((4,), 1.5))
+    blurred = gaussian_blur(views, torch.full((4,), 1.5), radius=4)
     assert blurred.mean().item() == pytest.approx(views.mean().item(), abs=1e-3)
     assert blurred.var() < views.var()
 
